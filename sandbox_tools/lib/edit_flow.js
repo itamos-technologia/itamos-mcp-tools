@@ -123,8 +123,8 @@ function isSegmentRead(o) {
 
 function optionsFor(seg, local) {
   const opts = [];
-  // replace on a container would only change its first line: edit a child.
-  if (!isContainer(seg)) opts.push('replace');
+  // replace on a container swaps the WHOLE block (save layer: insert new + delete old, one save).
+  opts.push('replace');
   opts.push('insert_before', 'insert_after', 'delete', seg.kind === 'deactivated' ? 'activate' : 'deactivate');
   const more = [];
   if (!String(local).includes('.')) more.push('move_after', 'move_before');   // the engine moves top-level segments only
@@ -141,6 +141,8 @@ function addEditBlock(o, ctx, jailedPath, coord) {
   try { token = makeToken(ctx, jailedPath, coord, loc.abs); } catch { return o; }
   const { opts, more } = optionsFor(o, loc.local);
   const out = { ...o };
+  // the engine's note describes its own replace (first line only); here replace on a block swaps all of it
+  if (typeof out.note === 'string') out.note = out.note.replace(/ Replace on "[^"]*" itself changes only its first line\(s\)\./, ' replace on the block itself swaps the whole block.');
   if (!isContainer(o) && typeof out.text === 'string') out.text = toShown(out.text, indent);
   // Extra actions, with what each one needs: only those this segment allows.
   const needs = more.map((m) => (m.startsWith('move_') ? `${m} (needs to="<address>")` : `${m} (needs from="<address>")`));
@@ -150,7 +152,7 @@ function addEditBlock(o, ctx, jailedPath, coord) {
     ...(needs.length ? { more: needs.join(', ') } : {}),
     content_rule: 'Write content from column 0, like text above; it is indented for you. Start with an empty line for a blank line above it.',
     next: exEdit(token, opts[0]),
-    ...(isContainer(o) ? { note: 'This is a container. To change code inside it, read the child segment you need and edit that one.' } : {}),
+    ...(isContainer(o) ? { note: 'This block has parts. replace swaps the WHOLE block: send it complete, from its first line to its end. To change one part only, read that part and edit it.' } : {}),
   };
   return out;
 }
@@ -280,7 +282,10 @@ async function runEdit(inner, args, ctx) {
   const content = typeof args.content === 'string' ? toEngine(args.content, indent, action.startsWith('insert_')) : undefined;
 
   const call = { path: t.path };
-  if (action === 'replace') { call.replace = t.coord; call.content = content; }
+  if (action === 'replace' && isContainer(seg)) {
+    // whole block: the save layer inserts the new block after the old one and deletes the old one, one save
+    call.replace_block = t.coord; call.replace_block_next = neighbour(t.coord, 1) || 'end'; call.content = content;
+  } else if (action === 'replace') { call.replace = t.coord; call.content = content; }
   else if (action === 'delete') call.delete = [t.coord];
   else if (action === 'deactivate') call.deactivate = t.coord;
   else if (action === 'activate') call.activate = t.coord;
@@ -333,7 +338,7 @@ function guard(ctx, args, res) {
 export const DESCRIPTION = 'Read code and edit it safely. read_file() lists your projects. ' +
   'EDITING TAKES TWO CALLS. 1) Read the segment: read_file(path="<project>", segment="<coordinate>"); the answer has edit.token and edit.options. ' +
   '2) read_file(edit="<that token>", action="<one option>", content="<new code>"). ' +
-  'Write content from column 0, like the text you read; it is indented for you. One segment per edit. Every edit is checked and saved at once ' +
+  'Write content from column 0, like the text you read; it is indented for you. One segment per edit; replace on a block (a function, loop, class ...) swaps the whole block. Every edit is checked and saved at once ' +
   '(a syntax error saves nothing and the token stays valid); after a save, read again before the next edit. ' +
   'Finding code: path=<project or folder> gives its structure with coordinates (e.g. "d.a.f"); segment="<file coordinate>" gives that file\'s map; ' +
   'segment="<file coordinate>.<segment>" (e.g. "d.a.f.31.17") gives that segment. search="<word>" on a file returns the lines containing it with their addresses. ' +

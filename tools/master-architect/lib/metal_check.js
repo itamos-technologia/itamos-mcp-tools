@@ -20,6 +20,7 @@
 // clang or the shim is missing (callers then keep their tree-sitter-only check).
 import { promises as fs, existsSync } from 'fs';
 import path from 'path';
+import { tmpBase } from './sandbox_tmp.js';
 import os from 'os';
 import { fileURLToPath } from 'url';
 import { execFile } from 'child_process';
@@ -243,7 +244,7 @@ export async function checkMetal(filePath, content) {
   if (!metalCheckAvailable()) return { available: false, errors: [] };
   const abs = path.resolve(filePath);
   const dirs = searchDirs(abs);
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'metal-check-'));
+  const root = await fs.mkdtemp(path.join(tmpBase(), 'metal-check-'));
   const prefix = path.join(root, 'm');
   const mirror = (p) => path.join(prefix, p);
   try {

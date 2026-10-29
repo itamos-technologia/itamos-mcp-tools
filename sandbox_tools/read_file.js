@@ -39,8 +39,11 @@ const isAnchor = (v) => ['start', 'end', '0', '-1'].includes(String(v).trim().to
 // Every field that holds a segment address, as [address, setter] pairs.
 function editCoords(args) {
   const fields = [];
-  for (const k of ['replace', 'comment_out', 'uncomment']) {
+  for (const k of ['replace', 'replace_block', 'comment_out', 'uncomment']) {
     if (typeof args[k] === 'string') fields.push([args[k], (v) => { args[k] = v; }]);
+  }
+  if (typeof args.replace_block_next === 'string' && !isAnchor(args.replace_block_next)) {
+    fields.push([args.replace_block_next, (v) => { args.replace_block_next = v; }]);
   }
   if (typeof args.undo === 'string' && !['all', 'true', 'false'].includes(args.undo)) {
     fields.push([args.undo, (v) => { args.undo = v; }]);
@@ -149,14 +152,14 @@ import path from 'node:path';
 // why. The targets the caller had read stay unlocked (their code on disk is
 // exactly what the caller saw), so a corrected version can be sent straight
 // away. After a successful save everything must be read again (fresh-read rule).
-const EDIT_VERBS = ['replace', 'insert', 'delete', 'move', 'comment_out', 'uncomment', 'paste'];
+const EDIT_VERBS = ['replace', 'replace_block', 'insert', 'delete', 'move', 'comment_out', 'uncomment', 'paste'];
 const isEditCall = (a) => !!a && EDIT_VERBS.some((k) => a[k] !== undefined && a[k] !== null && a[k] !== false);
 const parseRes = (res) => { try { return JSON.parse(res?.content?.[0]?.text); } catch { return null; } };
 
 // File-local addresses the edit acts on (the ones that needed a fresh read).
 function editTargets(a) {
   const t = [];
-  for (const k of ['replace', 'comment_out', 'uncomment']) if (typeof a[k] === 'string') t.push(a[k]);
+  for (const k of ['replace', 'replace_block', 'comment_out', 'uncomment']) if (typeof a[k] === 'string') t.push(a[k]);
   if (Array.isArray(a.delete)) t.push(...a.delete.map(String));
   if (a.move && typeof a.move.seg === 'string') t.push(a.move.seg);
   if (a.paste && typeof a.paste.to === 'string') t.push(a.paste.to);
@@ -173,6 +176,7 @@ function editAnchor(a) {
 
 function describeEdit(a, P) {
   const at = (c) => (isAnchor(c) ? String(c) : P(c));
+  if (typeof a.replace_block === 'string') return `replace ${P(a.replace_block)} (whole block)`;
   if (typeof a.replace === 'string') return `replace ${P(a.replace)}`;
   if (a.insert && Array.isArray(a.insert.between)) return `insert between ${a.insert.between.map(at).join(' and ')}`;
   if (Array.isArray(a.delete)) return `delete ${a.delete.map(P).join(', ')}`;
@@ -183,11 +187,20 @@ function describeEdit(a, P) {
   return 'edit';
 }
 
+// Whole-block replace (a function, loop, class ...): the engine's replace on a container changes only its
+// first line, so the new block goes in right after the old one and the old one (with all its parts) is
+// deleted, both in the edit buffer, before the single commit in editAndSave: one check, one saved version,
+// one undo. If either step fails, discard drops both and the file stays as it was.
+async function replaceBlock(a, file, ctx) {
+  // one engine edit (opReplaceBlock): insert new + delete old as a single compound edit
+  return tool.handler({ path: file, replace_block: a.replace_block, replace_block_next: a.replace_block_next || 'end', content: a.content }, ctx);
+}
+
 async function editAndSave(a, origPath, prefix, ctx) {
   const P = (addr) => (prefix ? `${prefix}.${addr}` : String(addr));
   const file = a.path;
   delete a.commit;                                   // saving is automatic
-  const editRes = await tool.handler(a, ctx);
+  const editRes = a.replace_block !== undefined ? await replaceBlock(a, file, ctx) : await tool.handler(a, ctx);
   const edit = parseRes(editRes);
   const applied = !!edit && !edit.error && !!(edit.replaced || edit.inserted || edit.deleted || edit.moved);
   if (!applied) return (prefix && edit) ? shimWrap(toProjectCoords(edit, prefix)) : editRes;

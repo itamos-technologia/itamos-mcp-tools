@@ -77,6 +77,7 @@ import { reindexFile, withBufferFacts } from './lib/scan.js';
 import { matchProjectRoot } from './lib/editor/architect-link.js';
 import { getProjectInfoForFile, markFileVerified, markFileUnverified, checkAndHandleDrift, checkImportResolution, discoverAndFileByLinks, storeFileContent, getStoredSkeleton, refreshFileModules, updateExternalSpecs } from './lib/editor/architect-link.js';
 import { detectExternalRefs, gatherSpecs } from './lib/external_detect.js';
+import { tmpBase } from './lib/sandbox_tmp.js';
 import { segmentFile as workerSegmentFile } from './lib/segmenter.js';
 import { dialectParser, dialectInfo, grammarParser } from './lib/dialect_grammars.js';
 import { cHeaderLanguage } from './lib/c_header.js';
@@ -848,7 +849,7 @@ function clearEditBuffer() {
 async function writeBufferToTemp(filePath, content) {
   const ext = path.extname(filePath);
   const hash = crypto.createHash('sha1').update(filePath).digest('hex').slice(0, 8);
-  const tmpPath = path.join(os.tmpdir(), `read_file_v3_${hash}${ext}`);
+  const tmpPath = path.join(tmpBase(), `read_file_v3_${hash}${ext}`);   // a sandbox's own slot, or the system temp
   await fs.writeFile(tmpPath, content, 'utf8');
   return tmpPath;
 }
@@ -1791,6 +1792,58 @@ function opReplace(buffer, address, content) {
   };
 }
 
+// Whole-block replace as ONE edit (a function, loop, class ... with all its parts). The plain replace on a
+// container changes only its first line, so: insert the new block right after the old one, delete the old one,
+// and fold both inverse entries into one compound entry. The one-edit-per-transaction guard, verify, commit and
+// undo all see a single edit. If the delete fails, the insert is rolled back and the buffer is as before.
+function dropEditRows(entries) {
+  for (const e of entries) {
+    if (e && e.rowId) { try { getDb().prepare('DELETE FROM edits WHERE id = ?').run(e.rowId); } catch {} }
+  }
+}
+
+function opReplaceBlock(buffer, address, nextAnchor, content) {
+  if (buffer.readonly) throw new Error('read buffer is not editable — edits go to the edit buffer (open the segment for edit first)');
+  const seg = buffer.findSegment(address);
+  if (!seg) return { error: `No segment at address "${address}"` };
+  if (seg.kind === 'whitespace' || seg.kind === 'gap') {
+    return { error: `Address "${address}" is a <gap> (structural whitespace separator) and cannot be edited.` };
+  }
+  const before = buffer.editStack.length;
+  const next = nextAnchor || 'end';
+  let ins = opInsert(buffer, address, next, content);
+  if (next !== 'end' && ins && typeof ins.error === 'string' && /No segment at address/.test(ins.error)) {
+    ins = opInsert(buffer, address, 'end', content);
+  }
+  if (!ins || ins.error) {
+    const undoneIns = buffer.editStack.splice(before);
+    for (const e of undoneIns.reverse()) applyInverse(buffer, e);
+    dropEditRows(undoneIns);
+    return ins || { error: 'the new block could not be placed' };
+  }
+  const del = opDelete(buffer, [address]);
+  if (!del || del.error) {
+    const undone = buffer.editStack.splice(before);
+    for (const e of [...undone].reverse()) applyInverse(buffer, e);
+    dropEditRows(undone);
+    buffer.invalidateVerify('replace_block rolled back');
+    return del || { error: 'the old block could not be removed' };
+  }
+  // An insert brings its own leading separator (nested: a copy of the sibling spacing; top level: the
+  // language's standard blank lines). In the old block's place the spacing before it (the parent's header
+  // or the previous gap) already exists, so drop the duplicate.
+  const insId = ins.inserted && ins.inserted.id;
+  if (insId) {
+    const t = buffer.segmentText.get(insId) || '';
+    buffer.segmentText.set(insId, t.replace(/^\n+[ \t]*/, ''));
+  }
+  const entries = buffer.editStack.splice(before);
+  const last = entries[entries.length - 1];
+  buffer.editStack.push({ ts: last.ts, kind: 'compound', segId: last.segId, entries });
+  buffer.invalidateVerify('replace_block');
+  return { replaced: address, block: true, dirty: buffer.isDirty() };
+}
+
 function opDelete(buffer, addresses) {
   if (buffer.readonly) throw new Error('read buffer is not editable — edits go to the edit buffer (open the segment for edit first)');
   const targets = [];
@@ -2323,6 +2376,12 @@ function opUncomment(buffer, address) {
 // =============================================================================
 
 function applyInverse(buffer, entry) {
+  if (entry.kind === 'compound') {
+    // one edit made of several steps (replace_block): undo them newest first, drop their rows
+    for (const e of [...entry.entries].reverse()) applyInverse(buffer, e);
+    dropEditRows(entry.entries);
+    return;
+  }
   if (entry.kind === 'replace') {
     buffer.segmentText.set(entry.segId, entry.prevText);
     return;
@@ -3293,7 +3352,7 @@ export default {
       const wantsEdit = args.commit || args.diff || args.verify !== undefined ||
         args.undo !== undefined || args.insert || args.move ||
         args.comment_out !== undefined || args.uncomment !== undefined ||
-        args.delete || args.replace !== undefined;
+        args.delete || args.replace !== undefined || args.replace_block !== undefined;
 
       if (wantsEdit) {
         const buffer = await getEditBuffer(args.path);
@@ -3342,6 +3401,13 @@ export default {
           if (rbw) return wrap(rbw);
           clearReadMarks(args.path);
           return await wrapMutate(opDelete(buffer, args.delete), buffer);
+        }
+        if (args.replace_block !== undefined) {
+          if (args.content === undefined) return wrap({ error: 'replace_block requires content' });
+          const rbw = rbwGuard(buffer, [args.replace_block], 'replace');
+          if (rbw) return wrap(rbw);
+          clearReadMarks(args.path);
+          return await wrapMutate(opReplaceBlock(buffer, args.replace_block, args.replace_block_next, args.content), buffer);
         }
         if (args.replace !== undefined) {
           if (args.content === undefined) return wrap({ error: 'replace requires content' });

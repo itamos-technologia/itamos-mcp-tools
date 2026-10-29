@@ -23,6 +23,7 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { tmpBase } from './sandbox_tmp.js';
 
 const BIN = {
   nginx: '/usr/sbin/nginx', systemdAnalyze: '/usr/bin/systemd-analyze', sshd: '/usr/sbin/sshd', ssh: '/usr/bin/ssh',
@@ -62,7 +63,7 @@ async function canSudo() {
   return _sudo;
 }
 
-const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'cfgcheck-'));
+const tmpDir = () => fs.mkdtempSync(path.join(tmpBase(), 'cfgcheck-'));
 const clean = (d) => { try { fs.rmSync(d, { recursive: true, force: true }); } catch {} };
 const tail = (s, n = 6) => String(s).trim().split('\n').filter(Boolean).slice(-n).join(' | ');
 
