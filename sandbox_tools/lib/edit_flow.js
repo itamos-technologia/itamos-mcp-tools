@@ -472,7 +472,8 @@ function guard(ctx, args, res) {
 export const DESCRIPTION = 'Read code and change it safely. read_file() lists your projects. ' +
   'READING: read_file(path="<project>") shows its file nodes: coordinate, file name and data flow (→ uses, ← used by, ext: databases/servers). ' +
   'segment="<file coordinate>" (e.g. "e.h") shows a file: its functions and classes with coordinates; segment="<coordinate>" (e.g. "e.h.31") shows that code. ' +
-  'Several at once with a list: segment=["e.h.31.3", "e.h.31.13"]. search="<word>" with segment="<file coordinate>" returns the lines containing it with their addresses. ' +
+  'Several at once with a list: segment=["e.h.31.3", "e.h.31.13"]. ' +
+  'search="<word>" finds it in the whole project without opening anything: file nodes with the coordinates of definitions and of the lines containing it (with line numbers). ' +
   'A big block lists its parts: read the part you need. "[off] ..." is deactivated code. ' +
   'CHANGING CODE TAKES TWO CALLS: 1) read_file(path="<project>", edit="<coordinate>") opens it: you get its current code and the actions. ' +
   '2) read_file(path="<project>", edit="<coordinate>", action="<one action>", content="<new code>") applies the change. ' +

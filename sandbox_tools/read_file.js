@@ -317,7 +317,7 @@ publicSchema.path = z.string().optional()
 publicSchema.segment = z.union([z.string(), z.array(z.string()).min(1).max(20)]).optional()
   .describe('A coordinate in the project: a file node ("e.h") or a part of it ("e.h.31.17"). Several at once: a list (up to 20), e.g. ["e.h.31.21.1.3","e.h.31.21.1.13"].');
 publicSchema.search = z.string().optional()
-  .describe('On a project: file nodes whose name matches. On a file node (segment="<file coordinate>"): its parts whose name matches, plus content_matches: code lines containing the word, each with the address of the part that holds it. Use it to jump to an error message, a call or a field.');
+  .describe('Finds the word in the whole project without opening anything: each file node with the coordinates of definitions and of the lines containing it (with line numbers). Use it for a function, an error message, a field or a table name.');
 
 // ── Undo: the project's last saved changes ──────────────────────────────────
 // Every successful save is logged (file, version before, version after,
@@ -478,7 +478,12 @@ function notFoundHelp(args) {
       + 'Files and code are opened by coordinate with segment.',
   };
   if (!projects.length) return { ...base, next: 'Clone a repository with git, or start a project with write_file(project="<name>").' };
-  const coord = sent.replace(/^[./]+/, '');
+  let rest = sent;
+  for (const p of projects) if (sent.startsWith(p.name + '/')) { rest = sent.slice(p.name.length + 1); break; }
+  let coord = rest.replace(/^[./]+/, '');
+  if (/^[a-z]+(\.[a-z]+)*$/.test(coord) && args?.segment !== undefined && /^\d+(\.\d+)*$/.test(String(args.segment))) {
+    coord = `${coord}.${args.segment}`;   // "wce/e.h" + segment "31" -> e.h.31
+  }
   if (/^[a-z]+(\.[a-z]+)*(\.\d+)*$/.test(coord)) {
     const fileCoord = coord.split(/\.(?=\d)/)[0];
     for (const p of projects) {
@@ -496,6 +501,67 @@ function notFoundHelp(args) {
     if (hits.length) return { ...base, next: hits.length === 1 ? hits[0] : hits.slice(0, 5) };
   }
   return { ...base, next: `read_file(path="${projects[0].name}") shows its file nodes with their coordinates.` };
+}
+
+// Project-wide search: every file node containing the word, with coordinates (definitions first, then lines with
+// their line numbers). Files without the word are skipped by a quick text check; caps keep big projects readable.
+const DEF_KINDS = /^(function|async function|method|class|struct|interface|enum|type|trait|impl|module|namespace|lexical_declaration|variable_declaration|const|let|var|decorated_definition|def)\b/i;
+
+async function projectSearch(project, term, ctx) {
+  const db = getDb();
+  const PER_FILE = 8, TOTAL = 60;
+  const files = db.prepare(
+    "SELECT address, rel_path, abs_path FROM files WHERE project_id = ? AND present_on_disk = 1 AND category != 'opaque_binary'"
+  ).all(project.id).sort((a, b) => a.address.localeCompare(b.address, undefined, { numeric: true }));
+  const q = term.toLowerCase();
+  const nameHits = files.filter((f) => path.basename(f.rel_path).toLowerCase().includes(q))
+    .map((f) => `${f.address} ${path.basename(f.rel_path)}`);
+  const results = [];
+  let shown = 0, filesWithHits = 0, truncated = false;
+  for (const f of files) {
+    let text;
+    try { text = fs.readFileSync(f.abs_path, 'utf8'); } catch { continue; }
+    if (!text.toLowerCase().includes(q)) continue;
+    filesWithHits++;
+    if (shown >= TOTAL) { truncated = true; continue; }
+    let r = null;
+    try { r = parseRes(await tool.handler({ path: f.abs_path, search: term }, ctx)); } catch { r = null; }
+    const defs = [], uses = [];
+    const defStarts = new Set();
+    for (const m of (r && Array.isArray(r.matches) ? r.matches : [])) {
+      const mm = String(m).match(/^(\S+)\s+(.*?)\s+\((\d+)-(\d+)\)$/);
+      if (mm && DEF_KINDS.test(mm[2])) {
+        defs.push(`${f.address}.${mm[1]}  ${mm[2]}  (definition, lines ${mm[3]}-${mm[4]})`);
+        defStarts.add(`${mm[1]}|${mm[3]}`);
+      }
+    }
+    if (r && Array.isArray(r.content_matches)) {
+      for (const c of r.content_matches) {
+        if (defStarts.has(`${c.address}|${c.line}`)) continue;   // the definition line itself is already listed
+        uses.push(`${c.address ? `${f.address}.${c.address}` : f.address}  line ${c.line}: ${c.code}`);
+      }
+    } else {
+      text.split('\n').forEach((l, i) => {
+        if (l.toLowerCase().includes(q)) uses.push(`${f.address}  line ${i + 1}: ${l.trim().slice(0, 160)}`);
+      });
+    }
+    const all = [...defs, ...uses];
+    const keep = all.slice(0, Math.min(PER_FILE, TOTAL - shown));
+    shown += keep.length;
+    results.push({ file: `${f.address} ${path.basename(f.rel_path)}`, hits: keep,
+                   ...(all.length > keep.length ? { more_in_this_file: all.length - keep.length } : {}) });
+  }
+  return {
+    project: project.name,
+    search: term,
+    ...(nameHits.length ? { file_names: nameHits } : {}),
+    files_with_hits: filesWithHits,
+    results,
+    ...(truncated ? { note: `showing ${results.length} of ${filesWithHits} files: use a more specific word` } : {}),
+    next: results.length
+      ? `Read a hit: read_file(path="${project.name}", segment="<coordinate>"); change it: read_file(path="${project.name}", edit="<coordinate>").`
+      : 'Nothing found in any file. Try another word (a part of a name, an error message, a table name).',
+  };
 }
 
 const sandboxReadFile = {
@@ -531,6 +597,12 @@ const sandboxReadFile = {
       return shimWrap({ message: 'Saving is automatic: every edit is checked and saved in the same call. To revert saved changes use undo (true = the last one, or a number up to 10).' });
     }
     if (args && args.undo !== undefined && !isEditCall(args)) return undoChanges(args, ctx);
+    // search is always the whole project, without opening anything (a segment passed along is ignored)
+    if (args && !isEditCall(args) && typeof args.search === 'string' && args.search.trim() && args.path) {
+      let target = null;
+      try { target = resolveProjectTarget(args.path); } catch { target = null; }
+      if (target && target.kind === 'project') return shimWrap(await projectSearch(target.project, args.search.trim(), ctx));
+    }
     let t;
     try {
       t = await translate(args, ctx);
