@@ -317,7 +317,7 @@ publicSchema.path = z.string().optional()
 publicSchema.segment = z.union([z.string(), z.array(z.string()).min(1).max(20)]).optional()
   .describe('A coordinate in the project: a file node ("e.h") or a part of it ("e.h.31.17"). Several at once: a list (up to 20), e.g. ["e.h.31.21.1.3","e.h.31.21.1.13"].');
 publicSchema.search = z.string().optional()
-  .describe('Finds the word in the whole project without opening anything: each file node with the coordinates of definitions and of the lines containing it (with line numbers). Use it for a function, an error message, a field or a table name.');
+  .describe('Finds the word in the whole project without opening anything: each file node with the coordinates of definitions and of the code containing it. Use it for a function, an error message, a field or a table name.');
 
 // ── Undo: the project's last saved changes ──────────────────────────────────
 // Every successful save is logged (file, version before, version after,
@@ -531,18 +531,18 @@ async function projectSearch(project, term, ctx) {
     for (const m of (r && Array.isArray(r.matches) ? r.matches : [])) {
       const mm = String(m).match(/^(\S+)\s+(.*?)\s+\((\d+)-(\d+)\)$/);
       if (mm && DEF_KINDS.test(mm[2])) {
-        defs.push(`${f.address}.${mm[1]}  ${mm[2]}  (definition, lines ${mm[3]}-${mm[4]})`);
+        defs.push(`${f.address}.${mm[1]}  ${mm[2]}  (definition)`);
         defStarts.add(`${mm[1]}|${mm[3]}`);
       }
     }
     if (r && Array.isArray(r.content_matches)) {
       for (const c of r.content_matches) {
         if (defStarts.has(`${c.address}|${c.line}`)) continue;   // the definition line itself is already listed
-        uses.push(`${c.address ? `${f.address}.${c.address}` : f.address}  line ${c.line}: ${c.code}`);
+        uses.push(`${c.address ? `${f.address}.${c.address}` : f.address}  ${c.code}`);
       }
     } else {
       text.split('\n').forEach((l, i) => {
-        if (l.toLowerCase().includes(q)) uses.push(`${f.address}  line ${i + 1}: ${l.trim().slice(0, 160)}`);
+        if (l.toLowerCase().includes(q)) uses.push(`${f.address}  ${l.trim().slice(0, 160)}`);
       });
     }
     const all = [...defs, ...uses];
