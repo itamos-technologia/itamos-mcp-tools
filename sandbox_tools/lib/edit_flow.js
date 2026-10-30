@@ -340,10 +340,11 @@ export const DESCRIPTION = 'Read code and edit it safely. read_file() lists your
   '2) read_file(edit="<that token>", action="<one option>", content="<new code>"). ' +
   'Write content from column 0, like the text you read; it is indented for you. One segment per edit; replace on a block (a function, loop, class ...) swaps the whole block. Every edit is checked and saved at once ' +
   '(a syntax error saves nothing and the token stays valid); after a save, read again before the next edit. ' +
-  'Finding code: path=<project or folder> gives its structure with coordinates (e.g. "d.a.f"); segment="<file coordinate>" gives that file\'s map; ' +
+  'Finding code: read_file(path="<project>") shows its file nodes: coordinate, file name and data flow (→ uses, ← used by, ext: databases/servers); ' +
+  'segment="<file coordinate>" (e.g. "e.h") opens a file node: its functions and classes with coordinates; ' +
   'segment="<file coordinate>.<segment>" (e.g. "d.a.f.31.17") gives that segment. search="<word>" on a file returns the lines containing it with their addresses. ' +
   'Several segments in one read: segment=["d.a.f.31.3","d.a.f.31.13"]. A big block lists its children: read the child you need. ' +
-  '"[off] ..." is deactivated code. path=<file> works the same with plain segment numbers. ' +
+  '"[off] ..." is deactivated code. path is always a project name: files and code are reached by coordinate only. ' +
   'undo=true reverts the project\'s last saved change, undo=<1-10> that many. trace=true: what a file connects to, or a project data-flow map.';
 
 export function withEditFlow(inner) {

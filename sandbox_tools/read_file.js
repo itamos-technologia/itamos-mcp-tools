@@ -196,6 +196,9 @@ async function replaceBlock(a, file, ctx) {
   return tool.handler({ path: file, replace_block: a.replace_block, replace_block_next: a.replace_block_next || 'end', content: a.content }, ctx);
 }
 
+// Files are named by coordinate and file name, never by path.
+const fileLabel = (prefix, rel) => (prefix ? `${prefix} ` : '') + path.basename(rel);
+
 async function editAndSave(a, origPath, prefix, ctx) {
   const P = (addr) => (prefix ? `${prefix}.${addr}` : String(addr));
   const file = a.path;
@@ -234,7 +237,7 @@ async function editAndSave(a, origPath, prefix, ctx) {
     return shimWrap({
       rejected: true,
       action,
-      file: rel,
+      file: fileLabel(prefix, rel),
       reason: saved && saved.blocked
         ? (syntax ? 'Syntax error: the file would not parse with this change.' : 'The file checker rejected this change.')
         : `The change could not be saved: ${saved?.error || saved?.message || 'unknown error'}`,
@@ -278,7 +281,7 @@ async function editAndSave(a, origPath, prefix, ctx) {
   return shimWrap({
     saved: true,
     action,
-    file: rel,
+    file: fileLabel(prefix, rel),
     checks: saved.check,
     ...(saved.not_checked ? { not_checked: saved.not_checked } : {}),
     ...(saved.incomplete ? { incomplete: saved.incomplete } : {}),
@@ -309,10 +312,12 @@ publicSchema.deactivate = z.string().optional()
   .describe('Switch off a code segment (address you have read). It stays in the file as "[off]" lines and shows as deactivated.');
 publicSchema.activate = z.string().optional()
   .describe('Switch a deactivated segment back on (address you have read). Only deactivated code can be activated, never a normal comment.');
+publicSchema.path = z.string().optional()
+  .describe('A project name (read_file() lists them). Omit to list your projects. Files and code are opened by coordinate with segment, never by path.');
 publicSchema.segment = z.union([z.string(), z.array(z.string()).min(1).max(20)]).optional()
-  .describe('In a file: a segment number ("31" or "31.17"). In a project: a coordinate, a file ("d.a.f") or a file plus segment ("d.a.f.31.17"). Several at once: a list (up to 20), e.g. ["e.h.31.21.1.3","e.h.31.21.1.13"]. Reading a segment unlocks it for editing.');
+  .describe('A coordinate in the project: a file node ("e.h") or a part of it ("e.h.31.17"). Several at once: a list (up to 20), e.g. ["e.h.31.21.1.3","e.h.31.21.1.13"]. Reading a segment unlocks it for editing.');
 publicSchema.search = z.string().optional()
-  .describe('On a project: files and folders whose path matches. On a file (path=<file>, or path=<project> with segment=<file coordinate>): segments whose name matches, plus content_matches — code lines containing the word, each with the address of the segment that holds it. Use it to jump to an error message, a call or a field instead of reading segment by segment.');
+  .describe('On a project: file nodes whose name matches. On a file node (segment="<file coordinate>"): its parts whose name matches, plus content_matches: code lines containing the word, each with the address of the part that holds it. Use it to jump to an error message, a call or a field.');
 
 // ── Undo: the project's last saved changes ──────────────────────────────────
 // Every successful save is logged (file, version before, version after,
@@ -413,7 +418,8 @@ async function undoChanges(args, ctx) {
     try { storeFileContent(row.abs_path, content, null, { changeType: 'undo', changeSummary: `reverted: ${row.action}` }); } catch { /* version row is best effort */ }
     db.prepare('UPDATE change_log SET undone = 1 WHERE id = ?').run(row.id);
     await tool.handler({ path: row.abs_path, discard: true }, ctx);   // fresh-read rule: clear read marks
-    undone.push({ reverted: row.action, file: rel });
+    const addr = db.prepare('SELECT address FROM files WHERE abs_path = ?').get(row.abs_path)?.address;
+    undone.push({ reverted: row.action, file: (addr ? `${addr} ` : '') + path.basename(rel) });
   }
   const left = root
     ? db.prepare('SELECT COUNT(*) AS c FROM change_log WHERE undone = 0 AND project_root = ?').get(root).c
@@ -427,8 +433,8 @@ async function undoChanges(args, ctx) {
 }
 
 const DESCRIPTION = 'Read anything, and edit it safely. read_file() lists your projects. ' +
-  'path=<project name or folder>: its structure only, no code: folders and files with coordinates ' +
-  '(letters = location, e.g. "d.a.f"); over ~3000 tokens it asks for search. A folder not scanned yet is scanned first. ' +
+  'path=<project>: its file nodes (coordinate, file name, data flow: → uses, ← used by, ext: databases/servers); ' +
+  'over ~3000 tokens it asks for search. ' +
   'path=<project> with segment="<file coordinate>" gives that file map (one line per segment); ' +
   'segment="<file coordinate>.<segment>" (e.g. "d.a.f.31.17") gives that segment. ' +
   'Find the spot first: search="<word>" on a file returns the code lines containing it, each with its segment address ' +
@@ -437,7 +443,6 @@ const DESCRIPTION = 'Read anything, and edit it safely. read_file() lists your p
   'and a list of its children with their first line of code: read the child you need. ' +
   'Read several segments in one call with a list: segment=["d.a.f.31.3","d.a.f.31.13"]. ' +
   'In maps, "// ..." is a comment and "[off] ..." is deactivated (switched-off) code. ' +
-  'path=<file> works the same with plain segment numbers. ' +
   'Editing: use the same path and coordinate you read with, and only change segments you have read since the last change. ' +
   'Each edit (replace/insert/delete/move/paste/deactivate/activate) is checked and saved in the same call: ' +
   'a syntax error or a failing config checker rejects it and nothing is saved; otherwise it is saved and the answer ' +
@@ -445,6 +450,53 @@ const DESCRIPTION = 'Read anything, and edit it safely. read_file() lists your p
   'Example: read_file(path="wce", segment="e.h.25"), then read_file(path="wce", replace="e.h.25", content="<new code>"). ' +
   'undo=true reverts the project\'s last saved change, undo=<1-10> that many. ' +
   'trace=true: what a file connects to, or a project data-flow map.';
+
+// No file-system path reaches the model: an absolute "path" in a result becomes file: "<coordinate> <name>".
+function hidePaths(out, prefix) {
+  if (!out || typeof out !== 'object') return out;
+  if (typeof out.path === 'string' && out.path.startsWith('/')) {
+    const name = path.basename(out.path);
+    delete out.path;
+    out.file = prefix ? `${prefix} ${name}` : name;
+  }
+  if (typeof out.folder === 'string' && out.folder.startsWith('/')) delete out.folder;
+  return out;
+}
+
+// A path that is not a project: say what path takes, and point to the right call when the sent text is a
+// coordinate (e.g. "e.h") or ends in a file name of a project (e.g. "e/ios_handler.py").
+function notFoundHelp(args) {
+  const slot = globalThis.__sandboxCtx?.getStore?.()?.slotDir || '';
+  let sent = String(args?.path ?? '');
+  if (slot && (sent === slot || sent.startsWith(slot + '/'))) sent = sent.slice(slot.length + 1);   // what the model sent
+  const db = getDb();
+  const projects = db.prepare('SELECT id, name, root_path FROM projects').all()
+    .filter((p) => slot && (p.root_path === slot || p.root_path.startsWith(slot + '/')));
+  const names = projects.map((p) => p.name);
+  const base = {
+    error: `"${sent}" is not a project. path takes a project name: ${names.length ? names.join(', ') : '(none yet)'}. `
+      + 'Files and code are opened by coordinate with segment.',
+  };
+  if (!projects.length) return { ...base, next: 'Clone a repository with git, or start a project with write_file(project="<name>").' };
+  const coord = sent.replace(/^[./]+/, '');
+  if (/^[a-z]+(\.[a-z]+)*(\.\d+)*$/.test(coord)) {
+    const fileCoord = coord.split(/\.(?=\d)/)[0];
+    for (const p of projects) {
+      const f = db.prepare('SELECT rel_path FROM files WHERE project_id = ? AND address = ?').get(p.id, fileCoord);
+      if (f) return { ...base, next: `read_file(path="${p.name}", segment="${coord}")  (${path.basename(f.rel_path)})` };
+    }
+  }
+  const name = path.basename(sent);
+  if (name && name.includes('.')) {
+    const hits = [];
+    for (const p of projects) {
+      for (const f of db.prepare('SELECT address FROM files WHERE project_id = ? AND (rel_path = ? OR rel_path LIKE ?)')
+        .all(p.id, name, '%/' + name)) hits.push(`read_file(path="${p.name}", segment="${f.address}")  (${name})`);
+    }
+    if (hits.length) return { ...base, next: hits.length === 1 ? hits[0] : hits.slice(0, 5) };
+  }
+  return { ...base, next: `read_file(path="${projects[0].name}") shows its file nodes with their coordinates.` };
+}
 
 const sandboxReadFile = {
   ...tool,
@@ -497,13 +549,13 @@ const sandboxReadFile = {
       return res;
     }
     const res = await tool.handler(t.args, ctx);
-    if (!t.filePrefix) return res;
-    try {
-      const text = res?.content?.[0]?.text;
-      return shimWrap(toProjectCoords(JSON.parse(text), t.filePrefix));
-    } catch {
-      return res;   // not JSON: pass it through unchanged
+    let out;
+    try { out = JSON.parse(res?.content?.[0]?.text); } catch { return res; }   // not JSON: pass it through unchanged
+    if (out && typeof out.error === 'string' && /^No file, folder or project named /.test(out.error)) {
+      return shimWrap(notFoundHelp(args));
     }
+    if (t.filePrefix) out = toProjectCoords(out, t.filePrefix);
+    return shimWrap(hidePaths(out, t.filePrefix));
   },
 };
 

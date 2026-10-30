@@ -39,11 +39,10 @@ export function listProjectsView() {
   const db = getDb();
   const rows = realProjects(db).map(p => ({
     name: p.name,
-    folder: p.root_path,
     files: db.prepare('SELECT COUNT(*) c FROM files WHERE project_id = ?').get(p.id).c,
   }));
   return rows.length
-    ? { projects: rows, next: 'read_file(path="<name>") shows a project\'s structure' }
+    ? { projects: rows, next: 'read_file(path="<name>") shows its file nodes and their data flow' }
     : { projects: [], next: 'No projects yet. read_file(path="<folder>") scans a folder into a project; write_file(project="<new name>") starts one.' };
 }
 
@@ -98,7 +97,99 @@ function natural(a, b) {
   return 0;
 }
 
+// ── Project skeleton: file nodes and their data flow (no folders, no paths) ──
+// One line per code file: coordinate, file name (language, lines), -> the files it uses, <- the files that use it
+// (coordinates), ext: the databases, servers and programs it talks to. Other files (docs, configs, images) are
+// listed compactly by coordinate and name. A model never needs a path: everything is opened by coordinate.
+const CODE_LANGS = new Set(['python', 'javascript', 'typescript', 'tsx', 'jsx', 'go', 'rust', 'c', 'cpp', 'java',
+  'kotlin', 'swift', 'ruby', 'php', 'csharp', 'bash', 'shell', 'lua', 'scala', 'dart', 'zig', 'haskell', 'r', 'julia',
+  'perl', 'elixir', 'erlang', 'ocaml', 'fsharp', 'sql', 'cuda', 'hip', 'metal', 'vue', 'svelte']);
+
 export function projectStructure(project, { search = null, full = false, subRel = '' } = {}) {
+  const db = getDb();
+  const files = db.prepare(
+    'SELECT address, rel_path, language, line_count, category FROM files WHERE project_id = ? AND present_on_disk = 1'
+  ).all(project.id);
+  const base = (rel) => rel.split('/').pop();
+  const byAddr = new Map(files.map((f) => [f.address, f]));
+  const add = (m, k, v) => { if (!m.has(k)) m.set(k, new Set()); m.get(k).add(v); };
+  const uses = new Map(), usedBy = new Map(), ext = new Map();
+  let edges = [];
+  try { edges = getTopology(project.id).edges || []; } catch { /* no data flow known yet */ }
+  for (const e of edges) {
+    if (!byAddr.has(e.from)) continue;
+    if (e.kind === 'imports') {
+      if (byAddr.has(e.to) && e.to !== e.from) { add(uses, e.from, e.to); add(usedBy, e.to, e.from); }
+    } else if (e.kind === 'db_connection') {
+      add(ext, e.from, `db ${e.to_name || e.to}`);
+    } else {
+      add(ext, e.from, String(e.to_name || e.to));
+    }
+  }
+  const under = (rel) => !subRel || rel === subRel || rel.startsWith(subRel + '/');
+  let sel = files.filter((f) => under(f.rel_path));
+  if (search) {
+    const q = search.toLowerCase();
+    sel = sel.filter((f) => f.rel_path.toLowerCase().includes(q));
+  }
+  sel.sort((a, b) => natural(a.address, b.address));
+  const label = (addr) => `${addr} ${base(byAddr.get(addr).rel_path)}`;
+  const isCode = (f) => f.category !== 'opaque_binary'
+    && (CODE_LANGS.has(f.language) || uses.has(f.address) || usedBy.has(f.address) || ext.has(f.address));
+  const nodes = [], other = [];
+  for (const f of sel) {
+    if (!isCode(f)) { other.push(label(f.address)); continue; }
+    let line = `${label(f.address)} (${f.language || '?'}${f.line_count != null ? `, ${f.line_count}` : ''})`;
+    const u = [...(uses.get(f.address) || [])].sort(natural);
+    const ub = [...(usedBy.get(f.address) || [])].sort(natural);
+    const x = [...(ext.get(f.address) || [])].sort();
+    if (u.length) line += ` → ${u.map(label).join(', ')}`;
+    if (ub.length) line += ` ← ${ub.join(', ')}`;
+    if (x.length) line += ` | ext: ${x.join(', ')}`;
+    nodes.push(line);
+  }
+  const entry = sel.filter((f) => isCode(f) && !usedBy.has(f.address) && uses.has(f.address)).map((f) => label(f.address));
+
+  const broken = db.prepare(`
+    SELECT COUNT(*) c FROM imports i JOIN files f ON f.id = i.file_id
+    WHERE f.project_id = ? AND i.is_external = 0 AND i.resolved_file_id IS NULL
+      AND (? = '' OR substr(f.rel_path, 1, length(?) + 1) = ? || '/')`).get(project.id, subRel, subRel, subRel).c;
+  let environment = describeEnvironment(project.root_path);
+  if (environment && environment.includes('/') && /: \//.test(environment)) environment = 'Python venv (outside the project)';
+  const head = {
+    project: project.name,
+    files: sel.length,
+    ...(environment ? { environment } : {}),
+    ...(search ? { search } : {}),
+    ...(broken ? { broken_imports: broken } : {}),
+  };
+  const legend = 'Each node: coordinate, file name (language, lines), → files it uses, ← files that use it, '
+    + 'ext: databases / servers / programs it talks to.';
+  const next = `Open a file node: read_file(path="${project.name}", segment="<file coordinate>") shows its functions and `
+    + `classes with coordinates; a part directly: segment="<file coordinate>.<part>". Find a file by name: search="<word>".`;
+  const view = { ...head, legend, ...(entry.length ? { entry_points: entry } : {}), nodes, ...(other.length ? { other } : {}), next };
+  if (full || tokens(view) <= TOKEN_LIMIT) return view;
+
+  // Too big: groups by the first coordinate letter, with a few file names, then a search.
+  const groups = new Map();
+  for (const f of sel) {
+    const g = f.address.split('.')[0];
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(base(f.rel_path));
+  }
+  return {
+    ...head,
+    too_large: true,
+    skeleton_tokens: tokens(view),
+    overview: [...groups.entries()].sort((a, b) => natural(a[0], b[0]))
+      .map(([g, names]) => `${g}.*  ${names.length} files (e.g. ${names.slice(0, 4).join(', ')})`),
+    next: `Narrow it: read_file(path="${project.name}", search="<part of a file name>"), or open a file node by `
+      + `coordinate. full_skeleton=true forces the whole list.`,
+  };
+}
+
+// The earlier folder-tree view (kept for reference; not used by read_file).
+function projectTree(project, { search = null, full = false, subRel = '' } = {}) {
   const db = getDb();
   const dirs = db.prepare('SELECT address, rel_path FROM directories WHERE project_id = ?').all(project.id);
   const files = db.prepare(
@@ -230,7 +321,7 @@ export function projectDataFlow(project) {
   const leadsOut = new Set(edges.map(e => e.from));
   const entries = nodes
     .filter(n => n.entry_point && n.kind === 'file' && n.category === 'supported' && leadsOut.has(n.id))
-    .map(n => label(n.id, n.rel_path));
+    .map(n => label(n.id, n.name));
   const view = {
     project: project.name,
     entry_points: entries,
