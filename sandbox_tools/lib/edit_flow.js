@@ -200,7 +200,7 @@ function addEditBlock(o, ctx, jailedPath, coord) {
     open: 'This segment is open for one change. Send one of the options with edit, action (and content).',
     content_rule: 'Write content from column 0, like text above; it is indented for you. Start with an empty line for a blank line above it.',
     next: exEdit(coord, opts[0], shownPath(ctx, jailedPath)),
-    ...(isContainer(o) ? { note: 'This block has parts. replace swaps the WHOLE block: send it complete, from its first line to its end. To change one part only, read that part and edit it.' } : {}),
+    ...(isContainer(o) ? { note: 'This block has parts. replace swaps the WHOLE block: send it complete, from its first line to its end. To change one part only, open that part: edit="<its address>".' } : {}),
   };
   return out;
 }
