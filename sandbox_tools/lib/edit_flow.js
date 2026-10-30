@@ -41,6 +41,19 @@ const fileHash = (abs) => createHash('sha1').update(fs.readFileSync(abs)).digest
 const exEdit = (handle, action, project) =>
   `read_file(${project ? `path=${q(project)}, ` : ''}edit=${q(handle)}, action=${q(action)}${NEEDS_CONTENT.has(action) ? ', content="<new code>"' : ''}${action.startsWith('move_') ? ', to="<address>"' : ''}${action === 'paste' ? ', from="<address>"' : ''})`;
 const exRead = (p, seg) => `read_file(path=${q(p)}, segment=${q(seg)})`;
+const exOpen = (p, c) => `read_file(path=${q(p)}, edit=${q(c)})`;
+
+// A segment list may arrive as one string: '["e.f.17.15","e.f.17.17"]' or 'e.f.17.15, e.f.17.17'.
+export function segmentList(seg) {
+  if (Array.isArray(seg)) return seg.map((x) => String(x).trim()).filter(Boolean);
+  if (typeof seg !== 'string') return null;
+  const t = seg.trim();
+  if (t.startsWith('[')) {
+    try { const a = JSON.parse(t); if (Array.isArray(a)) return a.map((x) => String(x).trim()).filter(Boolean); } catch { /* fall through */ }
+  }
+  if (!t.includes(',')) return null;
+  return t.replace(/^\[|\]$/g, '').split(',').map((x) => x.trim().replace(/^["'`]+|["'`]+$/g, '')).filter(Boolean);
+}
 
 // The path as the model knows it (project name or path inside its sandbox).
 function shownPath(ctx, abs) {
@@ -183,6 +196,7 @@ function addEditBlock(o, ctx, jailedPath, coord) {
   out.edit = {
     options: opts,
     ...(needs.length ? { more: needs.join(', ') } : {}),
+    open: 'This segment is open for one change. Send one of the options with edit, action (and content).',
     content_rule: 'Write content from column 0, like text above; it is indented for you. Start with an empty line for a blank line above it.',
     next: exEdit(coord, opts[0], shownPath(ctx, jailedPath)),
     ...(isContainer(o) ? { note: 'This block has parts. replace swaps the WHOLE block: send it complete, from its first line to its end. To change one part only, read that part and edit it.' } : {}),
@@ -190,19 +204,33 @@ function addEditBlock(o, ctx, jailedPath, coord) {
   return out;
 }
 
+// A plain read (segment=) is only reading: the code, and how to change it. Nothing is opened.
+function readOnlyView(o, ctx, jailedPath, coord) {
+  const loc = locate(jailedPath, coord);
+  if (!loc) return o;
+  let indent = '';
+  try { indent = lineIndent(loc.abs, o.lines); } catch { indent = ''; }
+  const out = { ...o };
+  if (typeof out.note === 'string') {
+    out.note = out.note.replace(/ Every part is now readable and editable by its address\./, ' Each part can be read, or opened for a change, by its address.')
+      .replace(/ Replace on "[^"]*" itself changes only its first line\(s\)\./, '');
+  }
+  if (!isContainer(o) && typeof out.text === 'string') out.text = toShown(out.text, indent);
+  out.next = `To change this code: ${exOpen(shownPath(ctx, jailedPath), coord)}`;
+  return out;
+}
+
 function augmentRead(res, args, ctx) {
   const obj = parse(res);
   if (!obj) return res;
-  const multi = Array.isArray(args.segment)
-    || (typeof args.segment === 'string' && args.segment.includes(','));
-  if (multi && Array.isArray(obj.segments)) {
-    const list = Array.isArray(args.segment) ? args.segment : args.segment.split(',');
-    const addrs = list.map((s) => String(s).trim()).filter(Boolean).slice(0, 20);
+  const list = segmentList(args.segment);
+  if (list && Array.isArray(obj.segments)) {
+    const addrs = list.slice(0, 20);
     if (addrs.length !== obj.segments.length) return res;
-    obj.segments = obj.segments.map((s, i) => (isSegmentRead(s) ? addEditBlock(s, ctx, args.path, addrs[i]) : s));
+    obj.segments = obj.segments.map((s, i) => (isSegmentRead(s) ? readOnlyView(s, ctx, args.path, addrs[i]) : s));
     return wrap(obj);
   }
-  return isSegmentRead(obj) ? wrap(addEditBlock(obj, ctx, args.path, args.segment)) : res;
+  return isSegmentRead(obj) ? wrap(readOnlyView(obj, ctx, args.path, args.segment)) : res;
 }
 
 // ── Errors that teach the right call ─────────────────────────────────────────
@@ -231,10 +259,10 @@ function strayEditFields(args, ctx) {
   if (!stray.length && !action) return null;
   const act = action && EDIT_ACTIONS.includes(action) ? action : 'replace';
   return {
-    error: `${[...stray, ...(action ? ['action'] : [])].join(', ')} given without edit, so nothing was changed. An edit needs the token from a read of that segment.`,
+    error: `${[...stray, ...(action ? ['action'] : [])].join(', ')} given without edit, so nothing was changed. Changing code goes through edit: open the segment, then send the action.`,
     example: [
-      `1) ${exRead(shownPath(ctx, args.path), args.segment !== undefined && !Array.isArray(args.segment) ? args.segment : '<coordinate>')}`,
-      `2) ${exEdit('<coordinate from step 1>', act, '<project>')}`,
+      `1) ${exOpen(shownPath(ctx, args.path), args.segment !== undefined && !Array.isArray(args.segment) ? args.segment : '<coordinate>')}`,
+      `2) ${exEdit('<that coordinate>', act, shownPath(ctx, args.path))}`,
     ],
   };
 }
@@ -292,26 +320,43 @@ function cleanContent(content, coord) {
   return { content: lines.join('\n'), cleaned };
 }
 
+// After a save every open segment of that file is closed: coordinates may have moved.
+function closeFile(ctx, abs) {
+  const rel = path.relative(ctx.sandboxDir, abs);
+  for (const [k, b] of READS) if (k.startsWith(`${ctx.sandboxDir}|`) && b.f === rel) READS.delete(k);
+}
+
 async function runEdit(inner, args, ctx) {
   args = normalizeEditArgs(args);
   const action = typeof args.action === 'string' ? args.action : '';
   const proj = typeof args.path === 'string' && args.path ? shownPath(ctx, args.path) : '<project>';
   const tokenEx = (act) => exEdit(args.edit, act || 'replace', proj);
   if (args.segment !== undefined || args.search !== undefined) {
-    return { error: 'An edit call takes only edit, action and content (to/from for move/paste). Reading and editing are two separate calls, so nothing was changed.', example: tokenEx(action) };
+    return { error: 'An edit call takes only path, edit, action and content (to/from for move/paste). Reading (segment) and changing (edit) are separate calls, so nothing was changed.', example: exOpen(proj, String(args.edit)) };
+  }
+  // edit alone opens the segment: its current code and the actions
+  if (!action && args.content === undefined && args.to === undefined && args.from === undefined) {
+    const coord = String(args.edit).trim();
+    if (typeof args.path !== 'string' || !args.path) {
+      return { error: 'Opening a segment needs path (the project) and edit (the coordinate).', example: exOpen('<project>', coord) };
+    }
+    const seg = parse(await inner.handler({ path: args.path, segment: coord }, ctx));
+    if (!isSegmentRead(seg)) {
+      return { error: seg && seg.error ? seg.error : `Nothing to open at ${coord}.`, example: exOpen(proj, '<coordinate>') };
+    }
+    return addEditBlock(seg, ctx, args.path, coord);   // registers it as open
   }
   const t = readToken(ctx, args.edit, args);
   if (t && t.notRead) {
     return {
-      error: `You have not read ${t.coord}${proj !== '<project>' ? ` in ${proj}` : ''} yet (or the server restarted), so nothing was changed. `
-        + 'A segment can be edited only after you read it.',
-      example: [`1) ${exRead(proj, t.coord)}`, `2) ${exEdit(t.coord, EDIT_ACTIONS.includes(action) ? action : 'replace', proj)}`],
+      error: `${t.coord} is not open, so nothing was changed. Open it first: you get its current code and the actions.`,
+      example: exOpen(proj, t.coord),
     };
   }
   if (!t) {
     return {
-      error: 'edit takes the coordinate of a segment you read (e.g. "e.h.31.21.1"), so nothing was changed.',
-      example: [`1) ${exRead(proj, '<coordinate>')}`, `2) ${exEdit('<that coordinate>', EDIT_ACTIONS.includes(action) ? action : 'replace', proj)}`],
+      error: 'edit takes a coordinate (e.g. "e.h.31.21.1"), so nothing was changed.',
+      example: exOpen(proj, '<coordinate>'),
     };
   }
   const p = shownPath(ctx, t.path);
@@ -346,7 +391,7 @@ async function runEdit(inner, args, ctx) {
     return {
       stale: true,
       nothing_saved: true,
-      reason: 'The file changed after you read this segment (every save changes the file). Below is the same address read again: check it is still the code you meant, then edit it by its coordinate.',
+      reason: 'The file changed since you opened this segment (every save changes the file). It is opened again below with its current code: check it is still the code you meant, then send the action.',
       current: fresh,
     };
   }
@@ -395,11 +440,12 @@ async function runEdit(inner, args, ctx) {
   }
   if (!out) return parse(res) || { error: 'The edit returned no answer.' };
   if (out.rejected) {
-    out.next = `Nothing was saved and the file is unchanged. Fix the content and send it again: ${tokenEx(action)}`;
+    out.next = `Nothing was saved and the file is unchanged; the segment is still open. Fix the content and send it again: ${tokenEx(action)}`;
   } else if (out.saved) {
-    out.next = `Saved. Read again before the next edit of this file (addresses may have moved), e.g. ${exRead(p, '<address from now>')}`;
+    closeFile(ctx, t.abs);
+    out.next = `Saved. The open segments of this file are closed (coordinates may have moved). To change more: ${exOpen(p, '<coordinate from now>')}`;
   } else if (out.error) {
-    out.example = exRead(p, t.coord);
+    out.example = exOpen(p, t.coord);
   }
   if (cleaned.length && out && typeof out === 'object') out.cleaned = cleaned;   // so the model learns the format
   return out;
@@ -423,18 +469,17 @@ function guard(ctx, args, res) {
 }
 
 // ── The tool the server sees ─────────────────────────────────────────────────
-export const DESCRIPTION = 'Read code and edit it safely. read_file() lists your projects. ' +
-  'EDITING TAKES TWO CALLS. 1) Read the segment: read_file(path="<project>", segment="<coordinate>"); the answer lists edit.options. ' +
-  '2) Edit it by the same coordinate: read_file(path="<project>", edit="<coordinate>", action="<one option>", content="<new code>"). ' +
-  'A segment can be edited only after you read it, and read again after each save. ' +
-  'Write content from column 0, like the text you read; it is indented for you. One segment per edit; replace on a block (a function, loop, class ...) swaps the whole block. Every edit is checked and saved at once ' +
-  '(a syntax error saves nothing: fix the content and send it again); after a save, read again before the next edit. ' +
-  'Finding code: read_file(path="<project>") shows its file nodes: coordinate, file name and data flow (→ uses, ← used by, ext: databases/servers); ' +
-  'segment="<file coordinate>" (e.g. "e.h") opens a file node: its functions and classes with coordinates; ' +
-  'segment="<file coordinate>.<segment>" (e.g. "d.a.f.31.17") gives that segment. search="<word>" on a file returns the lines containing it with their addresses. ' +
-  'Several segments in one read: segment=["d.a.f.31.3","d.a.f.31.13"]. A big block lists its children: read the child you need. ' +
-  '"[off] ..." is deactivated code. path is always a project name: files and code are reached by coordinate only. ' +
-  'undo=true reverts the project\'s last saved change, undo=<1-10> that many. trace=true: what a file connects to, or a project data-flow map.';
+export const DESCRIPTION = 'Read code and change it safely. read_file() lists your projects. ' +
+  'READING: read_file(path="<project>") shows its file nodes: coordinate, file name and data flow (→ uses, ← used by, ext: databases/servers). ' +
+  'segment="<file coordinate>" (e.g. "e.h") shows a file: its functions and classes with coordinates; segment="<coordinate>" (e.g. "e.h.31") shows that code. ' +
+  'Several at once with a list: segment=["e.h.31.3", "e.h.31.13"]. search="<word>" with segment="<file coordinate>" returns the lines containing it with their addresses. ' +
+  'A big block lists its parts: read the part you need. "[off] ..." is deactivated code. ' +
+  'CHANGING CODE TAKES TWO CALLS: 1) read_file(path="<project>", edit="<coordinate>") opens it: you get its current code and the actions. ' +
+  '2) read_file(path="<project>", edit="<coordinate>", action="<one action>", content="<new code>") applies the change. ' +
+  'Write content from column 0; it is indented for you. replace on a block (a function, loop, class ...) swaps the whole block. ' +
+  'Every change is checked and saved at once (a syntax error saves nothing: fix it and send it again). ' +
+  'A save closes the open segments of that file: open again for the next change. ' +
+  'path is always a project name. undo=true reverts the last saved change, undo=<1-10> that many. trace=true: what a file connects to, or a project data-flow map.';
 
 export function withEditFlow(inner) {
   const schema = { ...inner.schema };
@@ -444,9 +489,9 @@ export function withEditFlow(inner) {
   // SDK silently dropping them and turning the call into a plain read.
   for (const k of OLD_EDIT_KEYS) delete schema[k];
   schema.action = z.enum(['status', ...EDIT_ACTIONS]).optional()
-    .describe('With edit: what to do with the segment, one of the edit.options from your read. Without edit: "status" lists open buffers.');
+    .describe('With edit: one of the actions listed when you opened the segment. Without edit: "status" lists open buffers.');
   schema.edit = z.string().optional()
-    .describe('Step 2 of editing: the coordinate of the segment you read (e.g. "e.h.31.21.1"), with path, action (and content).');
+    .describe('The coordinate of the code to change (e.g. "e.h.31.21.1"). Alone (with path): opens it, showing its current code and the actions. With action (and content): applies the change.');
   schema.content = z.string().optional()
     .describe('New code for replace, insert_before or insert_after, written from column 0 (it is indented for you).');
   schema.to = z.string().optional().describe('move_after / move_before: the address to move the segment next to.');

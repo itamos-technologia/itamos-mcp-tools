@@ -20,7 +20,7 @@
 
 import tool from '../tools/master-architect/read_file.js';
 import { resolveProjectTarget, resolveCoordinate } from '../tools/master-architect/lib/project_view.js';
-import { withEditFlow } from './lib/edit_flow.js';   // two-call editing: read → edit token → one edit
+import { withEditFlow, segmentList } from './lib/edit_flow.js';   // two-call editing: read → edit token → one edit
 
 // ── Project coordinates for edits ───────────────────────────────────────────
 // Reads accept a project plus a coordinate (path="wce", segment="e.h.25").
@@ -315,7 +315,7 @@ publicSchema.activate = z.string().optional()
 publicSchema.path = z.string().optional()
   .describe('A project name (read_file() lists them). Omit to list your projects. Files and code are opened by coordinate with segment, never by path.');
 publicSchema.segment = z.union([z.string(), z.array(z.string()).min(1).max(20)]).optional()
-  .describe('A coordinate in the project: a file node ("e.h") or a part of it ("e.h.31.17"). Several at once: a list (up to 20), e.g. ["e.h.31.21.1.3","e.h.31.21.1.13"]. Reading a segment unlocks it for editing.');
+  .describe('A coordinate in the project: a file node ("e.h") or a part of it ("e.h.31.17"). Several at once: a list (up to 20), e.g. ["e.h.31.21.1.3","e.h.31.21.1.13"].');
 publicSchema.search = z.string().optional()
   .describe('On a project: file nodes whose name matches. On a file node (segment="<file coordinate>"): its parts whose name matches, plus content_matches: code lines containing the word, each with the address of the part that holds it. Use it to jump to an error message, a call or a field.');
 
@@ -508,8 +508,7 @@ const sandboxReadFile = {
     // project coordinates and file paths work as usual, and every shown
     // segment is unlocked for editing; the answers come back together.
     if (args && !isEditCall(args) && args.segment !== undefined) {
-      const list = Array.isArray(args.segment) ? args.segment
-        : (typeof args.segment === 'string' && args.segment.includes(',') ? args.segment.split(',') : null);
+      const list = segmentList(args.segment);   // a real list, or one string holding a list
       if (list) {
         const addrs = list.map((s) => String(s).trim()).filter(Boolean).slice(0, 20);
         const segments = [];
