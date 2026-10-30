@@ -498,6 +498,7 @@ function stripLines(res) {
       const o = {};
       for (const [k, x] of Object.entries(v)) {
         if (k === 'lines' || k === 'line' || k === 'line_count' || k === 'start_line' || k === 'end_line') continue;
+        if (k === 'id' && typeof x === 'string' && /^seg_/.test(x)) continue;   // internal segment key, not a handle
         o[k] = scrub(x);
       }
       return o;
