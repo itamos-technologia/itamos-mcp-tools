@@ -190,6 +190,7 @@ function addEditBlock(o, ctx, jailedPath, coord) {
   const out = { ...o };
   // the engine's note describes its own replace (first line only); here replace on a block swaps all of it
   if (typeof out.note === 'string') out.note = out.note.replace(/ Replace on "[^"]*" itself changes only its first line\(s\)\./, ' replace on the block itself swaps the whole block.');
+  if (typeof out.note === 'string') out.note = out.note.replace(/ Every part is now readable and editable by its address\./, ' Each part can also be opened on its own: edit="<its address>".');
   if (!isContainer(o) && typeof out.text === 'string') out.text = toShown(out.text, indent);
   // Extra actions, with what each one needs: only those this segment allows.
   const needs = more.map((m) => (m.startsWith('move_') ? `${m} (needs to="<address>")` : `${m} (needs from="<address>")`));
@@ -216,7 +217,7 @@ function readOnlyView(o, ctx, jailedPath, coord) {
       .replace(/ Replace on "[^"]*" itself changes only its first line\(s\)\./, '');
   }
   if (!isContainer(o) && typeof out.text === 'string') out.text = toShown(out.text, indent);
-  out.next = `To change this code: ${exOpen(shownPath(ctx, jailedPath), coord)}`;
+  out.next = `To replace it, insert code before/after it, move or delete it, open it: ${exOpen(shownPath(ctx, jailedPath), coord)}`;
   return out;
 }
 
@@ -244,7 +245,7 @@ function oldParamError(args, ctx) {
   else if (key === 'paste') target = args.paste ? args.paste.to : null;
   const action = OLD_TO_ACTION[key];
   return {
-    error: `"${key}=" is no longer used, so nothing was changed. Editing takes two calls: read the segment, then edit it with the token from that read.`,
+    error: `"${key}=" is no longer used, so nothing was changed. Changing code takes two calls: open the segment with edit="<coordinate>", then send the action.`,
     example: [
       `1) ${exRead(shownPath(ctx, args.path), typeof target === 'string' ? target : '<coordinate>')}`,
       `2) ${exEdit('<coordinate from step 1>', action, '<project>')}`,

@@ -121,7 +121,7 @@ function jobReport(job, sandboxDir) {
 
 export default {
   name: 'git',
-  description: 'Git operations inside your sandbox. Use clone to pull a repo: when it finishes, the folder is scanned into a project and read_file(path="<folder>") shows its structure. '
+  description: 'Git operations inside your sandbox. Use clone to pull a repo: when it finishes, the folder is scanned into a project and read_file(path="<project>") shows its file nodes. '
     + 'Small repos return the finished result directly; for bigger ones clone replies at once and keeps working in the background, so check it with action "job" every few seconds (never start the clone again). '
     + 'Use status to see changes and commit to save your work. clone defaults to the sandbox root when dir is omitted; pass the same dir to status/commit afterwards.',
   schema: {

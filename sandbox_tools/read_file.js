@@ -244,7 +244,7 @@ async function editAndSave(a, origPath, prefix, ctx) {
       ...(overEscaped ? { cause: `Your content contains ${literalBreaks} literal "\\n" escape sequences and ${realBreaks} real line breaks, so the code arrived as one long line. Send the code with real line breaks (and plain " quotes, not \\"), exactly as it should appear in the file.` } : {}),
       ...(errs.length ? { errors: errs.slice(0, 2) } : {}),
       nothing_saved: true,
-      next: `The file is unchanged and the target is still unlocked. Fix the content and send the ${action.split(' ')[0]} again.`,
+      next: `The file is unchanged and the segment is still open. Fix the content and send the ${action.split(' ')[0]} again.`,
     });
   }
 
@@ -286,7 +286,7 @@ async function editAndSave(a, origPath, prefix, ctx) {
     ...(saved.not_checked ? { not_checked: saved.not_checked } : {}),
     ...(saved.incomplete ? { incomplete: saved.incomplete } : {}),
     ...(now && now.length ? { now } : {}),
-    next: `Read again before the next edit: read_file(path="${shownPath}", segment="<address from now>")`,
+    next: `Saved. Open a segment with edit="<coordinate>" for the next change: read_file(path="${shownPath}", edit="<coordinate from now>")`,
   });
 }
 
@@ -428,7 +428,7 @@ async function undoChanges(args, ctx) {
     ...(undone.length ? { undone } : {}),
     ...(stopped ? { stopped } : {}),
     can_still_undo: left,
-    next: undone.length ? 'Read again before the next edit.' : 'Nothing was changed.',
+    next: undone.length ? 'Reverted. Open a segment with edit="<coordinate>" for the next change.' : 'Nothing was changed.',
   });
 }
 
@@ -443,10 +443,10 @@ const DESCRIPTION = 'Read anything, and edit it safely. read_file() lists your p
   'and a list of its children with their first line of code: read the child you need. ' +
   'Read several segments in one call with a list: segment=["d.a.f.31.3","d.a.f.31.13"]. ' +
   'In maps, "// ..." is a comment and "[off] ..." is deactivated (switched-off) code. ' +
-  'Editing: use the same path and coordinate you read with, and only change segments you have read since the last change. ' +
+  'Changing code: open the segment with edit="<coordinate>", then send the action. ' +
   'Each edit (replace/insert/delete/move/paste/deactivate/activate) is checked and saved in the same call: ' +
   'a syntax error or a failing config checker rejects it and nothing is saved; otherwise it is saved and the answer ' +
-  'shows the new coordinates of that area. Read again before the next edit. ' +
+  'shows the new coordinates of that area. Open a segment again for the next change. ' +
   'Example: read_file(path="wce", segment="e.h.25"), then read_file(path="wce", replace="e.h.25", content="<new code>"). ' +
   'undo=true reverts the project\'s last saved change, undo=<1-10> that many. ' +
   'trace=true: what a file connects to, or a project data-flow map.';
