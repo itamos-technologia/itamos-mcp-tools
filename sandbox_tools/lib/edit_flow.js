@@ -477,7 +477,8 @@ export const DESCRIPTION = 'Read code and change it safely. read_file() lists yo
   'CHANGING CODE TAKES TWO CALLS: 1) read_file(path="<project>", edit="<coordinate>") opens it: you get its current code and the actions. ' +
   '2) read_file(path="<project>", edit="<coordinate>", action="<one action>", content="<new code>") applies the change. ' +
   'Write content from column 0; it is indented for you. replace on a block (a function, loop, class ...) swaps the whole block. ' +
-  'Every change is checked and saved at once (a syntax error saves nothing: fix it and send it again). ' +
+  'Every change is validated and saved at once. If validation fails (level 1: syntax, level 2: checks such as a linter), ' +
+  'nothing is saved and the errors are shown: fix the content and send it again. ' +
   'A save closes the open segments of that file: open again for the next change. ' +
   'path is always a project name. undo=true reverts the last saved change, undo=<1-10> that many. trace=true: what a file connects to, or a project data-flow map.';
 
