@@ -625,6 +625,21 @@ const sandboxReadFile = {
     if (out && typeof out.error === 'string' && /^No file, folder or project named /.test(out.error)) {
       return shimWrap(notFoundHelp(args));
     }
+    if (t.filePrefix && out && typeof out.error === 'string') {
+      const m = out.error.match(/^No segment at address "([\d.]+)"/);
+      if (m) {
+        let proj = '<project>';
+        try { const tg = resolveProjectTarget(args.path); if (tg && tg.kind === 'project') proj = tg.project.name; } catch { /* keep */ }
+        const full = `${t.filePrefix}.${m[1]}`;
+        const parent = full.replace(/\.\d+$/, '');
+        return shimWrap({
+          error: `Nothing at ${full}.`,
+          next: parent !== t.filePrefix
+            ? `${parent} has no part there: read it whole: read_file(path="${proj}", segment="${parent}")`
+            : `read_file(path="${proj}", segment="${t.filePrefix}") lists the parts of this file.`,
+        });
+      }
+    }
     if (t.filePrefix) out = toProjectCoords(out, t.filePrefix);
     return shimWrap(hidePaths(out, t.filePrefix));
   },
