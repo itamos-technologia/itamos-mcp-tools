@@ -1,5 +1,5 @@
 // ── Two-call editing for read_file ──────────────────────────────────────────
-// Step 1, a read of one segment: the answer carries edit.token plus the actions
+// Step 1, a read of one segment: the answer carries the edit options (the coordinate is the handle) plus the actions
 // that fit that segment (edit.options) and a ready example call.
 // Step 2: read_file(edit=<token>, action=<option>, content=<code>) does exactly
 // one edit. The wrapper reads the segment itself first (that unlocks it in the
@@ -38,8 +38,8 @@ const q = (s) => JSON.stringify(String(s));
 const fileHash = (abs) => createHash('sha1').update(fs.readFileSync(abs)).digest('hex').slice(0, 12);
 
 // Example calls, ready to copy.
-const exEdit = (token, action) =>
-  `read_file(edit=${q(token)}, action=${q(action)}${NEEDS_CONTENT.has(action) ? ', content="<new code>"' : ''}${action.startsWith('move_') ? ', to="<address>"' : ''}${action === 'paste' ? ', from="<address>"' : ''})`;
+const exEdit = (handle, action, project) =>
+  `read_file(${project ? `path=${q(project)}, ` : ''}edit=${q(handle)}, action=${q(action)}${NEEDS_CONTENT.has(action) ? ', content="<new code>"' : ''}${action.startsWith('move_') ? ', to="<address>"' : ''}${action === 'paste' ? ', from="<address>"' : ''})`;
 const exRead = (p, seg) => `read_file(path=${q(p)}, segment=${q(seg)})`;
 
 // The path as the model knows it (project name or path inside its sandbox).
@@ -64,15 +64,49 @@ function locate(jailedPath, coord) {
   return null;
 }
 
+// Short edit tokens: the model gets a 5-character id; the token body (project path, coordinate, file, content
+// hash) stays here, per sandbox. A restart forgets them, and the error then asks for a fresh read.
+const SHORT_TOKENS = new Map();
+// Reads by (sandbox, project path, coordinate): an edit names the coordinate it read, and the recorded file hash
+// tells whether the file changed since. Forgotten on restart: the answer then asks for a fresh read.
+const READS = new Map();
+const COORD_RE = /^[a-z]+(\.[a-z]+)*(\.\d+)*$/;
+const SHORT_TOKENS_MAX = 20000;
+const TOKEN_CHARS = 'abcdefghijkmnpqrstuvwxyz23456789';   // no l/o/0/1: easy to copy exactly
+function shortId() {
+  let id = '';
+  for (let i = 0; i < 5; i++) id += TOKEN_CHARS[Math.floor(Math.random() * TOKEN_CHARS.length)];
+  return id;
+}
+
 function makeToken(ctx, jailedPath, coord, abs) {
   const rel = (p) => path.relative(ctx.sandboxDir, p);
   const body = { p: rel(jailedPath), c: String(coord), f: rel(abs), h: fileHash(abs) };
-  return Buffer.from(JSON.stringify(body)).toString('base64url');
+  let id = shortId();
+  while (SHORT_TOKENS.has(`${ctx.sandboxDir}|${id}`)) id = shortId();
+  SHORT_TOKENS.set(`${ctx.sandboxDir}|${id}`, body);
+  READS.set(`${ctx.sandboxDir}|${body.p}|${body.c}`, body);   // edit by coordinate: what was read, at which file state
+  if (READS.size > SHORT_TOKENS_MAX) READS.delete(READS.keys().next().value);
+  if (SHORT_TOKENS.size > SHORT_TOKENS_MAX) SHORT_TOKENS.delete(SHORT_TOKENS.keys().next().value);   // oldest first
+  return id;
 }
 
-function readToken(ctx, token) {
+function readToken(ctx, token, args = {}) {
   try {
-    const b = JSON.parse(Buffer.from(String(token), 'base64url').toString('utf8'));
+    const key = String(token).trim().replace(/^["'`]+|["'`]+$/g, '');
+    if (COORD_RE.test(key) && !SHORT_TOKENS.has(`${ctx.sandboxDir}|${key}`)) {
+      let b = null;
+      if (typeof args.path === 'string' && args.path) {
+        b = READS.get(`${ctx.sandboxDir}|${path.relative(ctx.sandboxDir, args.path)}|${key}`) || null;
+      } else {   // no path: fine when exactly one project has a read of this coordinate
+        const hits = [...READS.entries()].filter(([k]) => k.startsWith(`${ctx.sandboxDir}|`) && k.endsWith(`|${key}`));
+        if (hits.length === 1) b = hits[0][1];
+      }
+      if (!b) return { notRead: true, coord: key };
+      return { path: ctx.jailPath(b.p), coord: b.c, abs: ctx.jailPath(b.f), hash: b.h };
+    }
+    const b = SHORT_TOKENS.get(`${ctx.sandboxDir}|${key}`)
+      || JSON.parse(Buffer.from(key, 'base64url').toString('utf8'));   // earlier long tokens still work
     if (!b || ['p', 'c', 'f', 'h'].some((k) => typeof b[k] !== 'string')) return null;
     return { path: ctx.jailPath(b.p), coord: b.c, abs: ctx.jailPath(b.f), hash: b.h };
   } catch { return null; }
@@ -147,11 +181,10 @@ function addEditBlock(o, ctx, jailedPath, coord) {
   // Extra actions, with what each one needs: only those this segment allows.
   const needs = more.map((m) => (m.startsWith('move_') ? `${m} (needs to="<address>")` : `${m} (needs from="<address>")`));
   out.edit = {
-    token,
     options: opts,
     ...(needs.length ? { more: needs.join(', ') } : {}),
     content_rule: 'Write content from column 0, like text above; it is indented for you. Start with an empty line for a blank line above it.',
-    next: exEdit(token, opts[0]),
+    next: exEdit(coord, opts[0], shownPath(ctx, jailedPath)),
     ...(isContainer(o) ? { note: 'This block has parts. replace swaps the WHOLE block: send it complete, from its first line to its end. To change one part only, read that part and edit it.' } : {}),
   };
   return out;
@@ -186,7 +219,7 @@ function oldParamError(args, ctx) {
     error: `"${key}=" is no longer used, so nothing was changed. Editing takes two calls: read the segment, then edit it with the token from that read.`,
     example: [
       `1) ${exRead(shownPath(ctx, args.path), typeof target === 'string' ? target : '<coordinate>')}`,
-      `2) ${exEdit('<edit.token from step 1>', action)}`,
+      `2) ${exEdit('<coordinate from step 1>', action, '<project>')}`,
     ],
   };
 }
@@ -201,7 +234,7 @@ function strayEditFields(args, ctx) {
     error: `${[...stray, ...(action ? ['action'] : [])].join(', ')} given without edit, so nothing was changed. An edit needs the token from a read of that segment.`,
     example: [
       `1) ${exRead(shownPath(ctx, args.path), args.segment !== undefined && !Array.isArray(args.segment) ? args.segment : '<coordinate>')}`,
-      `2) ${exEdit('<edit.token from step 1>', act)}`,
+      `2) ${exEdit('<coordinate from step 1>', act, '<project>')}`,
     ],
   };
 }
@@ -216,20 +249,74 @@ function neighbour(coord, d) {
   return [...parts, String(n + d)].join('.');
 }
 
+// Small models mangle the call shape: {"action**: ": {"name": "replace", "content": ...}}, Action, a nested
+// object. Understand those instead of rejecting them.
+function normalizeEditArgs(args) {
+  const a = { ...args };
+  const takeKey = (want) => {
+    if (a[want] !== undefined) return;
+    const k = Object.keys(a).find((x) => x !== want && x.toLowerCase().replace(/[^a-z_]/g, '').includes(want));
+    if (k) { a[want] = a[k]; delete a[k]; }
+  };
+  takeKey('action');
+  if (a.action && typeof a.action === 'object' && !Array.isArray(a.action)) {
+    const o = a.action;
+    a.action = o.name ?? o.action ?? o.type ?? o.verb;
+    for (const k of ['content', 'to', 'from']) if (a[k] === undefined && o[k] !== undefined) a[k] = o[k];
+  }
+  takeKey('content');
+  if (typeof a.action === 'string') a.action = a.action.trim().toLowerCase().replace(/[^a-z_]/g, '');
+  return a;
+}
+
+// Content copied from a read display: drop the [coordinate] labels of the edited file (only when the first
+// non-empty line starts with one, and only labels of that file), then the common indentation.
+function cleanContent(content, coord) {
+  if (typeof content !== 'string') return { content, cleaned: [] };
+  const cleaned = [];
+  let lines = content.replace(/\r\n/g, '\n').split('\n');
+  const fileCoord = String(coord).split(/\.(?=\d)/)[0];
+  const esc = fileCoord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const label = /^\d/.test(fileCoord) ? /^\[\d+(\.\d+)*\] ?/ : new RegExp(`^\\[${esc}(\\.\\d+)*\\] ?`);
+  const first = lines.find((l) => l.trim() !== '');
+  if (first !== undefined && label.test(first)) {
+    lines = lines.map((l) => l.replace(label, ''));
+    cleaned.push('removed the [address] labels copied from the read (they are display only)');
+  }
+  const ind = lines.filter((l) => l.trim() !== '').map((l) => l.match(/^[ \t]*/)[0].length);
+  const common = ind.length ? Math.min(...ind) : 0;
+  if (common > 0) {
+    lines = lines.map((l) => l.slice(Math.min(common, l.match(/^[ \t]*/)[0].length)));
+    cleaned.push(`removed ${common} columns of common indentation (write from column 0; it is indented for you)`);
+  }
+  return { content: lines.join('\n'), cleaned };
+}
+
 async function runEdit(inner, args, ctx) {
+  args = normalizeEditArgs(args);
   const action = typeof args.action === 'string' ? args.action : '';
-  const tokenEx = (act) => exEdit(args.edit, act || 'replace');
+  const proj = typeof args.path === 'string' && args.path ? shownPath(ctx, args.path) : '<project>';
+  const tokenEx = (act) => exEdit(args.edit, act || 'replace', proj);
   if (args.segment !== undefined || args.search !== undefined) {
     return { error: 'An edit call takes only edit, action and content (to/from for move/paste). Reading and editing are two separate calls, so nothing was changed.', example: tokenEx(action) };
   }
-  const t = readToken(ctx, args.edit);
+  const t = readToken(ctx, args.edit, args);
+  if (t && t.notRead) {
+    return {
+      error: `You have not read ${t.coord}${proj !== '<project>' ? ` in ${proj}` : ''} yet (or the server restarted), so nothing was changed. `
+        + 'A segment can be edited only after you read it.',
+      example: [`1) ${exRead(proj, t.coord)}`, `2) ${exEdit(t.coord, EDIT_ACTIONS.includes(action) ? action : 'replace', proj)}`],
+    };
+  }
   if (!t) {
     return {
-      error: 'This edit token is not valid, so nothing was changed. Copy edit.token exactly as the read returned it.',
-      example: [`1) ${exRead('<project>', '<coordinate>')}`, `2) ${exEdit('<edit.token from step 1>', EDIT_ACTIONS.includes(action) ? action : 'replace')}`],
+      error: 'edit takes the coordinate of a segment you read (e.g. "e.h.31.21.1"), so nothing was changed.',
+      example: [`1) ${exRead(proj, '<coordinate>')}`, `2) ${exEdit('<that coordinate>', EDIT_ACTIONS.includes(action) ? action : 'replace', proj)}`],
     };
   }
   const p = shownPath(ctx, t.path);
+  const { content: cleanedContent, cleaned } = cleanContent(args.content, t.coord);
+  if (typeof args.content === 'string') args = { ...args, content: cleanedContent };
   if (!EDIT_ACTIONS.includes(action)) {
     return { error: `action must be one of the options from your read (${EDIT_ACTIONS.join(', ')}). Nothing was changed.`, example: tokenEx('replace') };
   }
@@ -251,7 +338,7 @@ async function runEdit(inner, args, ctx) {
   try { current = fileHash(t.abs); } catch { current = null; }
   const loc = locate(t.path, t.coord);
   if (current === null) {
-    return { error: 'The file of this token no longer exists. Nothing was changed.', example: exRead(p, '<coordinate>') };
+    return { error: 'This file no longer exists. Nothing was changed.', example: exRead(p, '<coordinate>') };
   }
   if (current !== t.hash || !loc || loc.abs !== t.abs) {
     let fresh = parse(await inner.handler({ path: t.path, segment: t.coord }, ctx));
@@ -259,7 +346,7 @@ async function runEdit(inner, args, ctx) {
     return {
       stale: true,
       nothing_saved: true,
-      reason: 'The file changed after this token was made (every save uses up the tokens of that file). Below is the same address read again: check it is still the code you meant, then use its new edit.token.',
+      reason: 'The file changed after you read this segment (every save changes the file). Below is the same address read again: check it is still the code you meant, then edit it by its coordinate.',
       current: fresh,
     };
   }
@@ -267,7 +354,7 @@ async function runEdit(inner, args, ctx) {
   // Read it now: this unlocks it in the engine, in this same request.
   const seg = parse(await inner.handler({ path: t.path, segment: t.coord }, ctx));
   if (!isSegmentRead(seg)) {
-    return { error: 'The segment of this token could not be read again. Nothing was changed.', example: exRead(p, t.coord), detail: seg && seg.error ? seg.error : undefined };
+    return { error: 'This segment could not be read again. Nothing was changed.', example: exRead(p, t.coord), detail: seg && seg.error ? seg.error : undefined };
   }
   const { opts, more } = optionsFor(seg, loc.local);
   if (![...opts, ...more].includes(action)) {
@@ -308,12 +395,13 @@ async function runEdit(inner, args, ctx) {
   }
   if (!out) return parse(res) || { error: 'The edit returned no answer.' };
   if (out.rejected) {
-    out.next = `Nothing was saved and the file is unchanged, so this token still works. Fix the content and send it again: ${tokenEx(action)}`;
+    out.next = `Nothing was saved and the file is unchanged. Fix the content and send it again: ${tokenEx(action)}`;
   } else if (out.saved) {
-    out.next = `Saved. This token is now used up: read again before the next edit, e.g. ${exRead(p, '<address from now>')}`;
+    out.next = `Saved. Read again before the next edit of this file (addresses may have moved), e.g. ${exRead(p, '<address from now>')}`;
   } else if (out.error) {
     out.example = exRead(p, t.coord);
   }
+  if (cleaned.length && out && typeof out === 'object') out.cleaned = cleaned;   // so the model learns the format
   return out;
 }
 
@@ -336,10 +424,11 @@ function guard(ctx, args, res) {
 
 // ── The tool the server sees ─────────────────────────────────────────────────
 export const DESCRIPTION = 'Read code and edit it safely. read_file() lists your projects. ' +
-  'EDITING TAKES TWO CALLS. 1) Read the segment: read_file(path="<project>", segment="<coordinate>"); the answer has edit.token and edit.options. ' +
-  '2) read_file(edit="<that token>", action="<one option>", content="<new code>"). ' +
+  'EDITING TAKES TWO CALLS. 1) Read the segment: read_file(path="<project>", segment="<coordinate>"); the answer lists edit.options. ' +
+  '2) Edit it by the same coordinate: read_file(path="<project>", edit="<coordinate>", action="<one option>", content="<new code>"). ' +
+  'A segment can be edited only after you read it, and read again after each save. ' +
   'Write content from column 0, like the text you read; it is indented for you. One segment per edit; replace on a block (a function, loop, class ...) swaps the whole block. Every edit is checked and saved at once ' +
-  '(a syntax error saves nothing and the token stays valid); after a save, read again before the next edit. ' +
+  '(a syntax error saves nothing: fix the content and send it again); after a save, read again before the next edit. ' +
   'Finding code: read_file(path="<project>") shows its file nodes: coordinate, file name and data flow (→ uses, ← used by, ext: databases/servers); ' +
   'segment="<file coordinate>" (e.g. "e.h") opens a file node: its functions and classes with coordinates; ' +
   'segment="<file coordinate>.<segment>" (e.g. "d.a.f.31.17") gives that segment. search="<word>" on a file returns the lines containing it with their addresses. ' +
@@ -357,7 +446,7 @@ export function withEditFlow(inner) {
   schema.action = z.enum(['status', ...EDIT_ACTIONS]).optional()
     .describe('With edit: what to do with the segment, one of the edit.options from your read. Without edit: "status" lists open buffers.');
   schema.edit = z.string().optional()
-    .describe('Step 2 of editing: the edit.token from your read of that segment. Send it with action (and content).');
+    .describe('Step 2 of editing: the coordinate of the segment you read (e.g. "e.h.31.21.1"), with path, action (and content).');
   schema.content = z.string().optional()
     .describe('New code for replace, insert_before or insert_after, written from column 0 (it is indented for you).');
   schema.to = z.string().optional().describe('move_after / move_before: the address to move the segment next to.');
