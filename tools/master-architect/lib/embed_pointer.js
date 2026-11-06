@@ -1,0 +1,61 @@
+// Pointers from the embedder: an untitled segment is named by its most central
+// sentence (the one whose vector is closest to the whole segment's), cut to about
+// 10 words. One /v1/embeddings call per segment (segment + its sentences in one
+// batch); nothing is generated, so nothing is invented.
+// On with ITAMOS_POINTERS=embed; uses ITAMOS_EMBEDDER_URL / ITAMOS_EMBEDDER_MODEL.
+
+export const POINTERS_EMBED = process.env.ITAMOS_POINTERS === 'embed';
+const EMBEDDER_URL = (process.env.ITAMOS_EMBEDDER_URL ?? 'http://127.0.0.1:8091').replace(/\/$/, '');
+const EMBEDDER_MODEL = process.env.ITAMOS_EMBEDDER_MODEL || 'embeddinggemma';
+const POINTER_WORDS = 10;
+const MAX_SENTENCES = 40;
+const MAX_CHARS = 8000;   // ~2k tokens: a bigger segment has no central sentence worth naming it by (keeps its own name)
+
+export function sentences(text) {
+  const out = [];
+  for (const line of text.split(/\n+/)) {
+    for (const s of line.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[]?[A-Z0-9])/)) {
+      const t = s.trim();
+      if (t.length >= 15 && t.length <= 600) out.push(t);
+    }
+  }
+  if (out.length <= MAX_SENTENCES) return out;
+  const step = out.length / MAX_SENTENCES;   // spread over the whole segment, not just its start
+  return Array.from({ length: MAX_SENTENCES }, (_, k) => out[Math.floor(k * step)]);
+}
+
+export function shortPointer(s) {
+  const words = s.split(' ');
+  const cut = words.slice(0, POINTER_WORDS).join(' ').replace(/[\s,;:.\-–—]+$/, '');
+  return words.length > POINTER_WORDS ? cut + ' …' : cut;
+}
+
+// The pointer for a text, or null (embedder off, too big, no usable sentence, or failure).
+export async function embedPointer(text) {
+  if (!EMBEDDER_URL || text.length > MAX_CHARS) return null;
+  const sents = sentences(text.replace(/\[edit\]/gi, ' ').replace(/\[\d+\]/g, ''));
+  if (!sents.length) return null;
+  if (sents.length === 1) return shortPointer(sents[0]);
+  try {
+    const res = await fetch(EMBEDDER_URL + '/v1/embeddings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: EMBEDDER_MODEL, input: [text, ...sents] }),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!res.ok) return null;
+    const vecs = (await res.json()).data.map((r) => r.embedding);
+    const norm = (v) => Math.sqrt(v.reduce((a, x) => a + x * x, 0)) || 1;
+    const whole = vecs[0], wn = norm(whole);
+    let best = 0, bestScore = -2;
+    for (let k = 1; k < vecs.length; k++) {
+      const v = vecs[k];
+      let dot = 0; for (let i = 0; i < v.length; i++) dot += v[i] * whole[i];
+      const score = dot / (wn * norm(v));
+      if (score > bestScore) { bestScore = score; best = k - 1; }
+    }
+    return shortPointer(sents[best]);
+  } catch {
+    return null;
+  }
+}

@@ -81,18 +81,24 @@ async function summarizeTitle(text, maxTokens = 50) {
 
 async function aiTitleElements(data) {
   const TEXT_KINDS = new Set(['text', 'region', 'section', 'main', 'quote', 'item']);
+  const textOf = (el) => data.sections?.[el.id] || el.summary || '';
   const candidates = data.elements.filter(el =>
     TEXT_KINDS.has(el.kind)
     && !el.label
     && el.summary
     && el.summary.length >= AI_TITLE_MIN_SUMMARY
+    // Pointers: a whole page or a big region has no central sentence worth naming it by
+    // (it picks a random fact), so only segments up to ~2k tokens get one.
+    && (!POINTERS_EMBED || textOf(el).length <= POINTER_MAX_CHARS)
   );
   if (candidates.length === 0) return;
-  const toTitle = candidates.slice(0, 15);
+  // The embedder is cheap (one short batch per segment), so pointers name more segments than titles did.
+  const toTitle = candidates.slice(0, POINTERS_EMBED ? 40 : 15);
   await Promise.all(toTitle.map(async (el) => {
-    const text = data.sections?.[el.id] || el.summary || '';
+    const text = textOf(el);
     if (text.length < AI_TITLE_MIN_SUMMARY) return;
-    const title = await summarizeTitle(text);
+    // ITAMOS_POINTERS=embed: the segment's central sentence from the embedder, no summarizer.
+    const title = POINTERS_EMBED ? await embedPointer(text) : await summarizeTitle(text);
     if (title && title.length > 2 && title.length < 120) {
       el.label = title;
       el.aiTitled = true;
@@ -114,15 +120,26 @@ async function aiTitleElements(data) {
 // matches words only).
 const EMBEDDER_URL_SKEL = (process.env.ITAMOS_EMBEDDER_URL ?? 'http://127.0.0.1:8091').replace(/\/$/, '');
 const EMBEDDER_MODEL_SKEL = process.env.ITAMOS_EMBEDDER_MODEL || 'embeddinggemma';
-const EMBED_DIMS = 768;             // all of EmbeddingGemma's dimensions (256 lost real matches)
-const EMBED_PIECE_TOKENS = 1800;    // under the model's 2048, leaving room for the title
+// Model settings come from env so another embedder can be tried without code changes:
+// EmbeddingGemma (default): 768 dims, 2048-token limit, 'task: search result | query: ' prefix.
+// Qwen3-Embedding / Harrier 0.6B: 1024 dims, 32k limit, 'Instruct: ...\nQuery: ' prefix,
+// documents plain (ITAMOS_EMBED_DOC_PLAIN=1).
+const EMBED_DIMS = parseInt(process.env.ITAMOS_EMBED_DIMS || '768', 10);   // all of the model's dimensions (256 lost real matches with Gemma)
+const EMBED_QUERY_PREFIX = process.env.ITAMOS_EMBED_QUERY_PREFIX ?? 'task: search result | query: ';
+const EMBED_DOC_PLAIN = process.env.ITAMOS_EMBED_DOC_PLAIN === '1';
+const EMBED_PIECE_TOKENS = parseInt(process.env.ITAMOS_EMBED_PIECE_TOKENS || '1800', 10);    // under the model's limit, leaving room for the title (Gemma 2048 → 1800; 32k models → 10000, a segment is then embedded whole)
 const EMBED_SURE_CHARS = 600;       // a text this short is always under the limit
 const EMBED_BATCH_CHARS = 24000;    // about 6-8k tokens per request
 const EMBED_PARALLEL = 6;           // requests in flight (the router spreads them over the GPUs)
 // A segment is a match when it stands out from the rest of THIS page (each page
 // has its own background similarity) and is close to the best one.
-const MEANING_Z = 2.5;              // standard deviations above the page's average
-const MEANING_SPREAD = 0.1;         // within this of the best match
+// Defaults fit EmbeddingGemma with the summarizer rerank; other models set their own
+// (WEB_SKELETON_MEANING_Z / WEB_SKELETON_MEANING_SPREAD): Qwen3 spreads its scores wider.
+const MEANING_Z = parseFloat(process.env.WEB_SKELETON_MEANING_Z || '2.5');   // standard deviations above the page's average
+// Words in a text: short items get no heading context (they would embed as the heading).
+const _words = (s) => (String(s || '').match(/[\p{L}\p{N}_]+/gu) || []).length;
+const EMBED_CONTEXT_MIN_WORDS = 8;
+const MEANING_SPREAD = parseFloat(process.env.WEB_SKELETON_MEANING_SPREAD || '0.1');   // within this of the best match
 const MEANING_MAX = 10;
 // Vector format: 2 = each segment embedded with its section heading as context.
 const EMBED_FORMAT = process.env.WEB_SKELETON_EMBED_CONTEXT === '0' ? 1 : 2;
@@ -174,6 +191,58 @@ function _unpackVec(s) {
   return new Int8Array(b.buffer, b.byteOffset, b.length);
 }
 
+// ── Pointers from the embedder (ITAMOS_POINTERS=embed): instead of a summarizer title,
+// an untitled segment is named by its most central sentence — the sentence whose vector
+// is closest to the whole segment's — cut to about 10 words. One embeddings call per
+// segment (segment + its sentences in one batch), no text generated, so nothing is invented.
+const POINTERS_EMBED = process.env.ITAMOS_POINTERS === 'embed';
+const POINTER_WORDS = 10;
+const POINTER_MAX_SENTENCES = 40;
+const POINTER_MAX_CHARS = 8000;   // ~2k tokens: bigger segments keep their own label
+function _sentences(text) {
+  const out = [];
+  // Wiki edit links and footnote marks are page furniture, not part of the sentence.
+  const clean = text.replace(/\[edit\]/gi, ' ').replace(/\[\d+\]/g, '');
+  for (const line of clean.split(/\n+/)) {
+    for (const s of line.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[]?[A-Z0-9])/)) {
+      const t = s.trim();
+      if (t.length >= 15 && t.length <= 600) out.push(t);
+    }
+  }
+  if (out.length <= POINTER_MAX_SENTENCES) return out;
+  const step = out.length / POINTER_MAX_SENTENCES;   // spread over the whole segment, not just its start
+  return Array.from({ length: POINTER_MAX_SENTENCES }, (_, k) => out[Math.floor(k * step)]);
+}
+function _shortPointer(s) {
+  const words = s.split(' ');
+  const cut = words.slice(0, POINTER_WORDS).join(' ').replace(/[\s,;:.\-–—]+$/, '');
+  return words.length > POINTER_WORDS ? cut + ' …' : cut;
+}
+async function embedPointer(text) {
+  if (!EMBEDDER_URL_SKEL) return null;
+  const sents = _sentences(text);
+  if (!sents.length) return null;
+  if (sents.length === 1) return _shortPointer(sents[0]);
+  try {
+    const d = await _embedPost('/v1/embeddings', { model: EMBEDDER_MODEL_SKEL, input: [text.slice(0, 30000), ...sents] }, 30000);
+    const vecs = d.data.map((r) => r.embedding);
+    const norm = (v) => Math.sqrt(v.reduce((a, x) => a + x * x, 0)) || 1;
+    const whole = vecs[0], wn = norm(whole);
+    let best = 0, bestScore = -2;
+    for (let k = 1; k < vecs.length; k++) {
+      const v = vecs[k];
+      let dot = 0; for (let i = 0; i < v.length; i++) dot += v[i] * whole[i];
+      const score = dot / (wn * norm(v));
+      if (score > bestScore) { bestScore = score; best = k - 1; }
+    }
+    return _shortPointer(sents[best]);
+  } catch (e) {
+    console.error('[web_skeleton] pointer skipped:', e.message);
+    return null;
+  }
+}
+
+
 // Embed every segment of a page: { model, dims, ms, segments, ids: { eN: [vec, ...] } },
 // or null when the embedder is off or fails (the page still renders; search then
 // matches words only).
@@ -184,45 +253,52 @@ async function embedElements(data) {
   const unique = new Map();   // same title + text is embedded once (repeated links, menus)
   let heading = '';           // the section a segment sits in: the last heading before it
   for (let i = 0; i < els.length; i++) {
-    const el = els[i];
-    const hasChildren = i + 1 < els.length && els[i + 1].depth > el.depth;
-    const body = ((hasChildren ? el.summary : (data.sections?.[el.id] || el.summary)) || '').trim();
-    const label = (el.label || '').trim();
-    if (el.kind === 'heading' && label) heading = label;
-    // With context, a paragraph under "Hallucination" is embedded as part of that section.
-    const title = EMBED_FORMAT === 2 && heading && heading !== label ? [heading, label].filter(Boolean).join(' › ') : label;
-    if (!title && !body) continue;
-    const key = title + '\u0000' + body;
-    if (!unique.has(key)) unique.set(key, { title, body, ids: [] });
-    unique.get(key).ids.push(el.id);
-  }
+  const el = els[i];
+  const hasChildren = i + 1 < els.length && els[i + 1].depth > el.depth;
+  const body = ((hasChildren ? el.summary : (data.sections?.[el.id] || el.summary)) || '').trim();
+  const label = (el.label || '').trim();
+  if (el.kind === 'heading' && label) heading = label;
+  // Controls ("show", "copy", "edit") carry no content: embedded, they only echo the page topic.
+  if (el.kind === 'button') continue;
+  // With context, a paragraph under "Hallucination" is embedded as part of that section.
+  // Only a real paragraph gets it: a one-word item under the page heading would otherwise
+  // be embedded as the heading itself and match every search about the page's topic.
+  const withContext = EMBED_FORMAT === 2 && heading && heading !== label && _words(body) >= EMBED_CONTEXT_MIN_WORDS;
+  const title = withContext ? [heading, label].filter(Boolean).join(' › ') : label;
+  if (!title && !body) continue;
+  const key = title + '\u0000' + body;
+  if (!unique.has(key)) unique.set(key, { title, body, ids: [] });
+  unique.get(key).ids.push(el.id);
+}
   const jobs = [...unique.values()];
   try {
-    const inputs = [];          // { job, text }
-    await _pool(jobs, 16, async (job) => {
-      const pieces = job.body ? await _pieces(job.body) : [job.title];
-      for (const p of pieces) inputs.push({ job, text: `title: ${job.title || 'none'} | text: ${p}` });
-    });
-    const batches = [];
-    let cur = [], len = 0;
-    for (const inp of inputs) {
-      if (cur.length && len + inp.text.length > EMBED_BATCH_CHARS) { batches.push(cur); cur = []; len = 0; }
-      cur.push(inp); len += inp.text.length;
-    }
-    if (cur.length) batches.push(cur);
-    const ids = {};
-    await _pool(batches, EMBED_PARALLEL, async (batch) => {
-      const d = await _embedPost('/v1/embeddings', { model: EMBEDDER_MODEL_SKEL, input: batch.map((b) => b.text) });
-      d.data.forEach((row, k) => {
-        const packed = _packVec(row.embedding);
-        for (const id of batch[k].job.ids) (ids[id] = ids[id] || []).push(packed);
-      });
-    });
-    return { model: EMBEDDER_MODEL_SKEL, dims: EMBED_DIMS, format: EMBED_FORMAT, ms: Date.now() - t0, segments: Object.keys(ids).length, ids };
-  } catch (e) {
-    console.error('[web_skeleton] embedding skipped:', e.message);
-    return null;
+  const inputs = [];          // { job, text }
+  // Gemma wants 'title: … | text: …'; Qwen3/Harrier documents take no instruction: title line, then text.
+  const docText = (title, p) => EMBED_DOC_PLAIN ? (title ? `${title}\n${p}` : p) : `title: ${title || 'none'} | text: ${p}`;
+  await _pool(jobs, 16, async (job) => {
+    const pieces = job.body ? await _pieces(job.body) : [job.title];
+    for (const p of pieces) inputs.push({ job, text: docText(job.title, p) });
+  });
+  const batches = [];
+  let cur = [], len = 0;
+  for (const inp of inputs) {
+    if (cur.length && len + inp.text.length > EMBED_BATCH_CHARS) { batches.push(cur); cur = []; len = 0; }
+    cur.push(inp); len += inp.text.length;
   }
+  if (cur.length) batches.push(cur);
+  const ids = {};
+  await _pool(batches, EMBED_PARALLEL, async (batch) => {
+    const d = await _embedPost('/v1/embeddings', { model: EMBEDDER_MODEL_SKEL, input: batch.map((b) => b.text) });
+    d.data.forEach((row, k) => {
+      const packed = _packVec(row.embedding);
+      for (const id of batch[k].job.ids) (ids[id] = ids[id] || []).push(packed);
+    });
+  });
+  return { model: EMBEDDER_MODEL_SKEL, dims: EMBED_DIMS, format: EMBED_FORMAT, ms: Date.now() - t0, segments: Object.keys(ids).length, ids };
+} catch (e) {
+  console.error('[web_skeleton] embedding skipped:', e.message);
+  return null;
+}
 }
 
 // The summarizer reads the best candidates and keeps the ones that really answer
@@ -265,27 +341,45 @@ async function meaningMatches(vectors, query, data = null) {
   if (!EMBEDDER_URL_SKEL || !vectors?.ids) return null;
   try {
     const d = await _embedPost('/v1/embeddings', {
-      model: EMBEDDER_MODEL_SKEL, input: `task: search result | query: ${query.slice(0, 1000)}`,
+      model: EMBEDDER_MODEL_SKEL, input: `${EMBED_QUERY_PREFIX}${query.slice(0, 1000)}`,
     }, 15000);
     const q = d.data[0].embedding.slice(0, vectors.dims || EMBED_DIMS);
     let qn = 0; for (const x of q) qn += x * x; qn = Math.sqrt(qn) || 1;
     const scored = [];
-    for (const [id, vecs] of Object.entries(vectors.ids)) {
-      let best = -1;
-      for (const s of vecs) {
-        const v = _unpackVec(s);
-        let dot = 0, vn = 0;
-        for (let i = 0; i < v.length; i++) { dot += q[i] * v[i]; vn += v[i] * v[i]; }
-        const score = dot / (qn * (Math.sqrt(vn) || 1));
-        if (score > best) best = score;
-      }
-      scored.push({ id, score: best });
-    }
+    // The same text in several places (menu, table of contents, heading) is scored once,
+// at its first place on the page, so copies don't fill the results or crowd out other passages.
+const seenVecs = new Set();
+const pageOrder = Object.entries(vectors.ids)
+  .sort((a, b) => (parseInt(a[0].slice(1), 10) || 0) - (parseInt(b[0].slice(1), 10) || 0));
+for (const [id, vecs] of pageOrder) {
+  const vkey = vecs.join('|');
+  if (seenVecs.has(vkey)) continue;
+  seenVecs.add(vkey);
+  let best = -1;
+  for (const s of vecs) {
+    const v = _unpackVec(s);
+    let dot = 0, vn = 0;
+    for (let i = 0; i < v.length; i++) { dot += q[i] * v[i]; vn += v[i] * v[i]; }
+    const score = dot / (qn * (Math.sqrt(vn) || 1));
+    if (score > best) best = score;
+  }
+  scored.push({ id, score: best });
+}
     if (!scored.length) return [];
     const mean = scored.reduce((a, m) => a + m.score, 0) / scored.length;
     const sd = Math.sqrt(scored.reduce((a, m) => a + (m.score - mean) ** 2, 0) / scored.length) || 1;
     scored.sort((a, b) => b.score - a.score);
     const top = scored[0].score;
+    // WEB_SKELETON_DEBUG_MEANING=1: log the page's score spread and top 10 (stderr → journal).
+    if (process.env.WEB_SKELETON_DEBUG_MEANING === '1') {
+      const els = new Map((data?.elements || []).map((e) => [e.id, e]));
+      console.error(`[web_skeleton] meaning "${query.slice(0, 60)}" n=${scored.length} mean=${mean.toFixed(3)} sd=${sd.toFixed(3)}`);
+      for (const m of scored.slice(0, 10)) {
+        const el = els.get(m.id) || {};
+        const txt = [el.label, data?.sections?.[m.id] || el.summary].filter(Boolean).join(' — ').replace(/\s+/g, ' ').slice(0, 90);
+        console.error(`  ${m.id} ${m.score.toFixed(3)} z=${((m.score - mean) / sd).toFixed(2)} ${el.kind || ''}: ${txt}`);
+      }
+    }
     const kept = await rerankCandidates(query, scored.slice(0, RERANK_CANDIDATES), data);
     if (kept) {
       const byId = new Map(scored.map((m) => [m.id, m]));
@@ -826,7 +920,7 @@ function cacheGet(url) {
 // MAX_PARALLEL_RENDERS at once across all slots (the rest wait briefly), and
 // the slot's tab is closed right after each render so its renderer process
 // ends. Reading cached pages costs nothing and is never limited.
-const RENDER_LIMIT = parseInt(process.env.WEB_SKELETON_RENDERS_PER_WINDOW || '3', 10);
+const RENDER_LIMIT = parseInt(process.env.WEB_SKELETON_RENDERS_PER_WINDOW || '0', 10);   // 0 = off (was 3 per 5 min with 500 slots; 10 slots now)
 const RENDER_WINDOW_MS = parseInt(process.env.WEB_SKELETON_RENDER_WINDOW_MIN || '5', 10) * 60000;
 const MAX_PARALLEL_RENDERS = parseInt(process.env.WEB_SKELETON_MAX_PARALLEL || '16', 10);
 const RENDER_WAIT_MS = 60000;
@@ -914,6 +1008,8 @@ function _recentRenders(slot) {
 async function withRender(fn) {
   const slot = _slot();
   if (!slot) return fn();   // outside the sandbox: unchanged
+  // RENDER_LIMIT 0 = no per-sandbox window limit (memory and parallel-render guards still apply).
+  const overLimit = () => RENDER_LIMIT > 0 && _recentRenders(slot).length >= RENDER_LIMIT;
   const limitError = () => {
     const log = _recentRenders(slot);
     const wait = Math.max(1, Math.ceil((RENDER_WINDOW_MS - (Date.now() - log[0])) / 1000));
@@ -922,7 +1018,7 @@ async function withRender(fn) {
       + `The next one is available in ${wait}s.`
       + (cached.length ? ` Pages you can still read without limit (read action): ${cached.join(', ')}` : ''));
   };
-  if (_recentRenders(slot).length >= RENDER_LIMIT) throw limitError();
+  if (overLimit()) throw limitError();
   await _acquireRender();
   let released = false;
   const release = () => {
@@ -933,9 +1029,8 @@ async function withRender(fn) {
   };
   _earlyRelease.set(slot, release);
   try {
-    const log = _recentRenders(slot);
-    if (log.length >= RENDER_LIMIT) throw limitError();   // a parallel call got there first
-    log.push(Date.now());
+    if (overLimit()) throw limitError();   // a parallel call got there first
+    _recentRenders(slot).push(Date.now());
     let out = await fn();
     const dropped = _evicted.get(slot);
     _evicted.delete(slot);
@@ -1452,7 +1547,8 @@ async function actionSkeleton(url, viewport = DEFAULT_VIEWPORT, context = null, 
 // Cache first — but only a page rendered at THIS size (a different size reflows the page).
 const cached = cacheGetFor(url, viewport);
   if (cached) {
-    if (context && (cached.vectors?.format || 1) !== EMBED_FORMAT) {
+    // Vectors from another format or another embedder are rebuilt: two models' vectors never mix.
+    if (context && ((cached.vectors?.format || 1) !== EMBED_FORMAT || cached.vectors?.model !== EMBEDDER_MODEL_SKEL)) {
       const vectors = await embedElements({ elements: cached.skeleton, sections: cached.sections });
       if (vectors) { cached.vectors = vectors; cacheSet(url, cached); }
     }

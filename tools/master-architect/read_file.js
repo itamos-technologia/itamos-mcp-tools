@@ -240,12 +240,13 @@ async function aiTitleSegments(segments, content) {
     s._needsAiTitle && (s.endByte - s.startByte) >= AI_TITLE_MIN_CHARS
   );
   if (needsTitle.length === 0) return;
+  // ITAMOS_POINTERS=embed: the segment's central sentence from the embedder, no summarizer.
+  const { POINTERS_EMBED, embedPointer } = await import('./lib/embed_pointer.js');
   for (const seg of needsTitle) {
     // The whole paragraph, never cut: the summarizer's context fits it. A text
     // too large for any GPU is refused by the router and keeps its first line.
     const text = content.slice(seg.startByte, seg.endByte);
-    const prompt = PROMPT_TPL.replace('{text}', text);
-    const title = await summarize(prompt);
+    const title = POINTERS_EMBED ? await embedPointer(text) : await summarize(PROMPT_TPL.replace('{text}', text));
     if (title && title.length > 2 && title.length < 120) {
       seg.name = title.length > 60 ? title.slice(0, 57) + '...' : title;
       seg.aiTitled = true;
