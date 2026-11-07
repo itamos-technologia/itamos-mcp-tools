@@ -37,7 +37,7 @@ import { createHash } from 'node:crypto';
 import { logCost } from '../../mcp_tools/lib/cost_log.js';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { annotateCode, parseCodeAddress, readCode } from './code_view.js';
+import { annotateCode, codeOutline, parseCodeAddress, readCode } from './code_view.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -144,6 +144,8 @@ const EMBED_SHORT_WORDS = 4;
 // A segment holding at least this share of its parent's text (and contained in it) is a wrapper's
 // content: the parent's vector already covers it.
 const EMBED_WRAPPER_SHARE = 0.9;
+// A code/text block longer than this (~2k tokens) is embedded part by part (e12.1, e12.2 ...).
+const EMBED_PART_MIN_CHARS = 8000;
 const MEANING_SPREAD = parseFloat(process.env.WEB_SKELETON_MEANING_SPREAD || '0.1');   // within this of the best match
 // Absolute floor: below it nothing on the page is about the search (0 = off; Qwen3: ~0.45).
 const MEANING_MIN = parseFloat(process.env.WEB_SKELETON_MEANING_MIN || '0');
@@ -273,6 +275,7 @@ async function embedElements(data) {
   let heading = '';           // the section a segment sits in: the last heading before it
   const parents = [];           // open ancestors: [{ depth, text }]
 let skippedShort = 0;
+const partLabels = {};        // part address of a big code/text block ("e1.37") → its short label
 for (let i = 0; i < els.length; i++) {
   const el = els[i];
   const hasChildren = i + 1 < els.length && els[i + 1].depth > el.depth;
@@ -284,6 +287,29 @@ for (let i = 0; i < els.length; i++) {
   if (el.kind === 'heading' && label) heading = label;
   // Controls ("show", "copy", "edit") carry no content: embedded, they only echo the page topic.
   if (el.kind === 'button') continue;
+  // A big code or text block (a whole book as one plain-text element, a long script) is
+  // embedded part by part, with the same parts and numbers read shows (e12.1, e12.2 ...),
+  // so a search names the part to read, not just the block.
+  if (el.kind === 'code') {
+    const text = data.sections?.[el.id] || '';
+    if (text.length > EMBED_PART_MIN_CHARS) {
+      try {
+        const o = await codeOutline(text, el.lang || el.label || '');
+        const ps = (o.segs || []).filter((s) => s.kind !== 'whitespace' && s.kind !== 'gap');
+        if (ps.length > 1) {
+          ps.forEach((s, k) => {
+            const addr = `${el.id}.${k + 1}`;
+            const ptext = o.srcLines.slice(s.startLine - 1, s.endLine).join('\n').trim();
+            if (_words(ptext) < EMBED_SHORT_WORDS) return;
+            const where = s.startLine === s.endLine ? `line ${s.startLine}` : `lines ${s.startLine}-${s.endLine}`;
+            partLabels[addr] = `${String(o.label(s) || '').slice(0, 80)} (${where})`;
+            unique.set('\u0001' + addr, { title: '', body: ptext, ids: [addr] });
+          });
+          continue;
+        }
+      } catch { /* a block that cannot be outlined is embedded whole below */ }
+    }
+  }
   if (el.kind !== 'heading') {
     const own = (body || label).replace(/\s+/g, ' ').trim();
     // A short leaf (menu entry, link, cell: under 4 words) whose text its parent already
@@ -331,7 +357,11 @@ if (process.env.WEB_SKELETON_DEBUG_MEANING === '1') {
       for (const id of batch[k].job.ids) (ids[id] = ids[id] || []).push(packed);
     });
   });
-  return { model: EMBEDDER_MODEL_SKEL, dims: EMBED_DIMS, format: EMBED_FORMAT, ms: Date.now() - t0, segments: Object.keys(ids).length, ids };
+  if (process.env.WEB_SKELETON_DEBUG_MEANING === '1') {
+    console.error(`[web_skeleton] embedded ${inputs.length} inputs in ${batches.length} batches, ${Date.now() - t0} ms (${Object.keys(partLabels).length} block parts)`);
+  }
+  // parts: labels of the block parts that were embedded, so a search can name them.
+  return { model: EMBEDDER_MODEL_SKEL, dims: EMBED_DIMS, format: EMBED_FORMAT, ms: Date.now() - t0, segments: Object.keys(ids).length, ids, parts: partLabels };
 } catch (e) {
   console.error('[web_skeleton] embedding skipped:', e.message);
   return null;
@@ -386,8 +416,13 @@ async function meaningMatches(vectors, query, data = null) {
     // The same text in several places (menu, table of contents, heading) is scored once,
 // at its first place on the page, so copies don't fill the results or crowd out other passages.
 const seenVecs = new Set();
-const pageOrder = Object.entries(vectors.ids)
-  .sort((a, b) => (parseInt(a[0].slice(1), 10) || 0) - (parseInt(b[0].slice(1), 10) || 0));
+// Page order: element number, then part number for block parts ("e1.37" after "e1.9").
+const _order = (id) => String(id).slice(1).split('.').map((n) => parseInt(n, 10) || 0);
+const pageOrder = Object.entries(vectors.ids).sort((a, b) => {
+  const x = _order(a[0]), y = _order(b[0]);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] ?? -1) - (y[i] ?? -1); if (d) return d; }
+  return 0;
+});
 for (const [id, vecs] of pageOrder) {
   const vkey = vecs.join('|');
   if (seenVecs.has(vkey)) continue;
@@ -400,7 +435,9 @@ for (const [id, vecs] of pageOrder) {
     const score = dot / (qn * (Math.sqrt(vn) || 1));
     if (score > best) best = score;
   }
-  scored.push({ id, score: best });
+  // A part of a big block ("e1.37") carries its short label, so the map can name it.
+  const label = vectors.parts?.[id];
+  scored.push(label ? { id, score: best, label } : { id, score: best });
 }
     if (!scored.length) return [];
     const mean = scored.reduce((a, m) => a + m.score, 0) / scored.length;
@@ -2131,7 +2168,21 @@ function formatSkeleton(data, viewport, context = null, layout = null, full = fa
     if (q.includes(' ')) { matchSet = pick(t => t.includes(q)); matchMode = 'exact phrase'; }
     if (!matchSet.size && words.length >= 2) { matchSet = pickOwn(t => words.every(w => t.includes(w))); matchMode = 'all words'; }
     if (!matchSet.size && q && !q.includes(' ')) { matchSet = pick(t => t.includes(q)); matchMode = 'word'; }
-    if (!matchSet.size && data.meaning?.length) { matchSet = new Set(data.meaning.map((m) => m.id)); matchMode = 'meaning'; }
+    // Meaning hits on parts of a big code/text block ("e1.37") mark the block as a match
+    // and are listed under it by address and label, so the next step is read on that part.
+    const partHits = new Map();   // block element id → [{ id: 'e1.37', label }]
+    if (!matchSet.size && data.meaning?.length) {
+      matchSet = new Set();
+      for (const m of data.meaning) {
+        const dot = String(m.id).indexOf('.');
+        if (dot < 0) { matchSet.add(m.id); continue; }
+        const blockId = m.id.slice(0, dot);
+        matchSet.add(blockId);
+        if (!partHits.has(blockId)) partHits.set(blockId, []);
+        partHits.get(blockId).push(m);
+      }
+      matchMode = 'meaning';
+    }
     // The embedder answered and nothing on the page is about the search: say so, rather
     // than fall back to single common words ("how", "configure") that match noise.
     const meaningSaidNone = Array.isArray(data.meaning) && data.meaning.length === 0;
@@ -2164,7 +2215,13 @@ function formatSkeleton(data, viewport, context = null, layout = null, full = fa
       }
     }
 
-    lines.push(`MATCHES: ${matchSet.size} of ${data.elementCount ?? elements.length} elements (${matchMode})`);
+    // A block with matched parts counts its parts, not itself.
+    let partCount = 0;
+    for (const hits of partHits.values()) partCount += hits.length;
+    const partsNote = partHits.size
+      ? ` + ${partCount} part${partCount === 1 ? '' : 's'} of ${partHits.size} large block${partHits.size === 1 ? '' : 's'}`
+      : '';
+    lines.push(`MATCHES: ${matchSet.size - partHits.size} of ${data.elementCount ?? elements.length} elements${partsNote} (${matchMode})`);
     lines.push('---');
 
     for (const el of elements) {
@@ -2176,6 +2233,15 @@ function formatSkeleton(data, viewport, context = null, layout = null, full = fa
         const lang = el.lang && el.lang !== 'plaintext' ? ' ' + el.lang : '';
         const title = el.codeTitle ? ` "${el.codeTitle}"` : '';
         const size = el.lines ? ` (${el.lines} lines)` : '';
+        const hits = partHits.get(el.id);
+        if (hits) {
+          // Only the matching parts, in page order: address, label, line range. read gives the text.
+          lines.push(`${indent}○ [${el.id}] code${lang}${title}${size}`);
+          const num = (id) => id.split('.').slice(1).map(Number);
+          hits.sort((a, b) => { const x = num(a.id), y = num(b.id); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] ?? -1) - (y[i] ?? -1); if (d) return d; } return 0; });
+          for (const h of hits) lines.push(`${indent}  ○ [${h.id}] ${h.label || 'part'} ★`);
+          continue;
+        }
         lines.push(`${indent}○ [${el.id}] code${lang}${title}${size}${isMatch ? ' ★' : ''}`);
         continue;
       }
