@@ -2,6 +2,11 @@
 
 Status: idea, not started (Nov 2026). Router: `router/llm-router.js` (:8090 summarizer, :8091 embedder).
 
+**BC-250 rejected (7 Nov 2026):** LLVM declares no dot instructions for gfx1013 (no INT8 dot4 /
+INT4 dot8, same class as the V340's gfx900), so it is only ~half an MI50 in FP16 at
+€250–330. The wake/sleep node design below is kept for other self-contained nodes with
+INT8 dot support.
+
 ## Idea
 Cheap self-contained AMD BC-250 boards (Zen 2 + RDNA2 gfx1013, 16 GB GDDR6 shared,
 ~448 GB/s, ~220 W under load) as extra embedder / small-model nodes.
