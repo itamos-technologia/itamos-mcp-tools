@@ -68,7 +68,13 @@ const SHELL_SIGNS = /^#!|\$\{?\w|\b(then|fi|done|esac)\b|\s\|\s|&&|^\s*[A-Za-z_]
 export function detectCodeLanguage(text, hint = '') {
   const h = String(hint || '').toLowerCase().replace(/^(language-|lang-)/, '');
   if (h && HINTS[h]) return HINTS[h];
-  if (!text || !text.trim() || text.length > MAX_DETECT_BYTES) return 'plaintext';
+  if (!text || !text.trim()) return 'plaintext';
+  // A big file (a raw 5,000-line source) is detected on its first part, cut at a line end:
+  // giving up on size made a C++ file "plaintext", split on blank lines like prose.
+  if (text.length > MAX_DETECT_BYTES) {
+    const cutAt = text.lastIndexOf('\n', MAX_DETECT_BYTES);
+    text = text.slice(0, cutAt > 0 ? cutAt : MAX_DETECT_BYTES);
+  }
   if (looksLikeShell(text)) return 'shell';
   const lines = text.split('\n').filter((l) => l.trim()).length;
   const hasPhpTag = /<\?(php|=)/.test(text);
@@ -133,12 +139,14 @@ export async function codeOutline(text, hint = '') {
   const srcLines = text.split('\n');
   const firstLine = (s) => cut((srcLines.slice(s.startLine - 1, s.endLine).find((l) => l.trim()) || '').trim(), 70);
   // "function load_model", "class Cache", "variable app"; statements and
-  // plain text are shown by their first line.
+  // plain text are shown by their first line. A name that already starts with
+  // its kind ("struct naive_trie") is not prefixed again ("struct struct ...").
   const label = (s) => {
     const word = kindWord(s.kind);
     if (!word) return firstLine(s);
     const name = realName(String(s.name || '').replace(/\s+/g, ' ').trim());
-    return name ? `${word} ${name}` : `${word}: ${firstLine(s)}`;
+    if (!name) return `${word}: ${firstLine(s)}`;
+    return name.toLowerCase().startsWith(word.toLowerCase() + ' ') ? name : `${word} ${name}`;
   };
   const top = parts(segs);
   const main = top.find((s) => !/^(import|comment)$/.test(kindWord(s.kind)));
@@ -151,11 +159,23 @@ export async function codeOutline(text, hint = '') {
 
 // Give every code element of a freshly read page its language, size and title
 // (stored with the page, so the map can show them without parsing again).
+// A raw file (a page that is just one code block: raw.githubusercontent.com/.../x.cpp, a .txt)
+// takes its language from the URL's extension when the block has no language class.
 export async function annotateCode(data) {
-  for (const el of data.elements || []) {
-    if (el.kind !== 'code') continue;
+  const els = data.elements || [];
+  const codeEls = els.filter((el) => el.kind === 'code');
+  let urlHint = '';
+  if (codeEls.length === 1 && els.length <= 3) {
     try {
-      const o = await codeOutline(data.sections?.[el.id] || '', el.label || '');
+      const ext = (new URL(data.url).pathname.match(/\.([a-z0-9+#]+)$/i) || [])[1] || '';
+      if (HINTS[ext.toLowerCase()]) urlHint = ext.toLowerCase();
+    } catch { /* no usable URL */ }
+  }
+  for (const el of codeEls) {
+    try {
+      const own = String(el.label || '').toLowerCase().replace(/^(language-|lang-)/, '');
+      const hint = HINTS[own] ? el.label : (urlHint || el.label || '');
+      const o = await codeOutline(data.sections?.[el.id] || '', hint);
       el.lang = o.lang; el.lines = o.lines; el.codeTitle = o.title;
     } catch { /* a snippet that cannot be outlined stays a plain code line */ }
   }
@@ -168,18 +188,58 @@ export function parseCodeAddress(id) {
   return { elementId: m[1], path: m[2] ? m[2].slice(1).split('.').map(Number) : [] };
 }
 
+// A block with more parts than this is shown as an outline, not a full list: a book or a
+// 5,000-line file has thousands of parts, and listing them all fills a model's context.
+const MAX_LISTED_PARTS = 80;
+const OUTLINE_LINES = 60;
+const MAX_HEADINGS = 120;
+const MAX_LIST_CHARS = 12000;   // ~3k tokens: a full part list up to this size is shown whole
+
 function listParts(prefix, segs, label, out) {
   const ps = parts(segs);
-  for (let i = 0; i < ps.length; i++) {
-    const s = ps[i];
+  const line = (s, i) => {
     const inner = parts(s.children).length;
-    out.push(`  ${prefix}.${i + 1}  ${cut(label(s), 80)} (${lineRange(s)})${inner ? ` · ${inner} parts` : ''}`);
+    return `  ${prefix}.${i + 1}  ${cut(label(s), 80)} (${lineRange(s)})${inner ? ` · ${inner} parts` : ''}`;
+  };
+  // The full list, with a run of 3+ imports folded into one line ("e1.1-e1.20  20 imports").
+  const full = [];
+  for (let i = 0; i < ps.length; i++) {
+    let j = i;
+    while (j + 1 < ps.length && /^import\b/.test(label(ps[i])) && /^import\b/.test(label(ps[j + 1]))) j++;
+    if (j - i >= 2) {
+      full.push(`  ${prefix}.${i + 1}-${prefix}.${j + 1}  ${j - i + 1} imports (lines ${ps[i].startLine}-${ps[j].endLine})`);
+      i = j;
+    } else full.push(line(ps[i], i));
   }
+  // Shown whole while it is a reasonable size (~3k tokens): a source file's list of
+  // functions is what a reader wants. Bigger (a book, thousands of paragraphs): an outline.
+  if (ps.length <= MAX_LISTED_PARTS || full.join('\n').length <= MAX_LIST_CHARS) {
+    out.push(...full);
+    return ps.length;
+  }
+  // Outline: its headings (chapters, sections) when it has a usable number of them,
+  // otherwise evenly spaced landmarks. Every listed address can be read directly.
+  const heads = [];
+  ps.forEach((s, i) => { if (s.kind === 'heading') heads.push(i); });
+  let pick;
+  let what;
+  if (heads.length >= 3 && heads.length <= MAX_HEADINGS) {
+    pick = heads;
+    what = `its ${heads.length} headings`;
+  } else {
+    const step = Math.ceil(ps.length / OUTLINE_LINES);
+    pick = [];
+    for (let i = 0; i < ps.length; i += step) pick.push(i);
+    what = `every ${step}th part as a landmark`;
+  }
+  out.push(`  (${ps.length} parts, too many to list: showing ${what}. To find something inside, open the page with a context — matching parts are listed by address. Or read ${prefix}.N directly.)`);
+  for (const i of pick) out.push(line(ps[i], i));
   return ps.length;
 }
 
-// Snippets this short are shown whole: their map would cost more than the code.
-const SHOW_WHOLE_LINES = 8;
+// Snippets this short are shown whole: their map would cost more than the code
+// (an 11-line REPL example gave a 7-line map with duplicate parse-error parts).
+const SHOW_WHOLE_LINES = 30;
 
 // read on a code element or one of its parts.
 export async function readCode(elementId, path, text, hint = '') {

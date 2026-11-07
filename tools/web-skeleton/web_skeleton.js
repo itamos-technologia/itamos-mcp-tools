@@ -302,7 +302,7 @@ for (let i = 0; i < els.length; i++) {
             const ptext = o.srcLines.slice(s.startLine - 1, s.endLine).join('\n').trim();
             if (_words(ptext) < EMBED_SHORT_WORDS) return;
             const where = s.startLine === s.endLine ? `line ${s.startLine}` : `lines ${s.startLine}-${s.endLine}`;
-            partLabels[addr] = `${String(o.label(s) || '').slice(0, 80)} (${where})`;
+            partLabels[addr] = { label: `${String(o.label(s) || '').slice(0, 80)} (${where})`, from: s.startLine, to: s.endLine };
             unique.set('\u0001' + addr, { title: '', body: ptext, ids: [addr] });
           });
           continue;
@@ -436,7 +436,7 @@ for (const [id, vecs] of pageOrder) {
     if (score > best) best = score;
   }
   // A part of a big block ("e1.37") carries its short label, so the map can name it.
-  const label = vectors.parts?.[id];
+  const label = vectors.parts?.[id]?.label;
   scored.push(label ? { id, score: best, label } : { id, score: best });
 }
     if (!scored.length) return [];
@@ -1644,6 +1644,7 @@ const cached = cacheGetFor(url, viewport);
       elements: cached.skeleton,
       sections: cached.sections,
       rawBytes: cached.rawBytes || 0,
+      blockParts: cached.vectors?.parts || null,
       meaning: context ? await meaningMatches(cached.vectors, context, { elements: cached.skeleton, sections: cached.sections }) : null,
     }, viewport, context, layout, full);
   }
@@ -1730,6 +1731,7 @@ const cached = cacheGetFor(url, viewport);
       vectors,
     });
 
+    data.blockParts = vectors?.parts || null;   // parts of big blocks, for word matches on parts
     if (context) data.meaning = await meaningMatches(vectors, context, data);
     return formatSkeleton(data, viewport, context, layout, full);
   } finally {
@@ -2034,7 +2036,10 @@ function buildOutline(data, viewport, layout, fullTokens) {
 
 function formatSkeleton(data, viewport, context = null, layout = null, full = false) {
   const lines = [];
-  lines.push(`PAGE: ${data.title}`);
+  // A raw file has no title: show its file name ("llama-vocab.cpp") instead of nothing.
+  let pageTitle = data.title || '';
+  if (!pageTitle) { try { pageTitle = decodeURIComponent(new URL(data.url).pathname.split('/').filter(Boolean).pop() || ''); } catch { /* keep empty */ } }
+  lines.push(`PAGE: ${pageTitle}`);
   lines.push(`URL: ${data.url}`);
   lines.push(`VIEWPORT: ${viewport.width}x${viewport.height} scrollH:${data.pageHeight}`);
 
@@ -2193,6 +2198,25 @@ function formatSkeleton(data, viewport, context = null, layout = null, full = fa
       const roots = words.map((w) => w.replace(/(ations?|ments?|ings?|ed|es|s|ly)$/, '')).filter((r) => r.length >= 4);
       if (roots.length) { matchSet = pick(t => roots.some(r => t.includes(r))); matchMode = 'word root'; }
     }
+    // Word matches inside a big code/text block: list its matching parts (the addresses
+    // read uses) like meaning hits, instead of only the block.
+    if (matchSet.size && !matchMode.startsWith('meaning') && data.blockParts) {
+      const rootsW = words.map((w) => w.replace(/(ations?|ments?|ings?|ed|es|s|ly)$/, '')).filter((r) => r.length >= 4);
+      const pred = (matchMode === 'exact phrase' || matchMode === 'word') ? (t) => t.includes(q)
+        : matchMode === 'all words' ? (t) => words.every((w) => t.includes(w))
+        : matchMode === 'any word' ? (t) => words.some((w) => t.includes(w))
+        : matchMode === 'word root' ? (t) => rootsW.some((r) => t.includes(r)) : null;
+      if (pred) for (const el of elements) {
+        if (el.kind !== 'code' || !matchSet.has(el.id)) continue;
+        const src = (data.sections?.[el.id] || '').split('\n');
+        const hits = [];
+        for (const [addr, p] of Object.entries(data.blockParts)) {
+          if (!addr.startsWith(el.id + '.') || !p || typeof p !== 'object') continue;
+          if (pred(src.slice(p.from - 1, p.to).join('\n').toLowerCase())) hits.push({ id: addr, label: p.label });
+        }
+        if (hits.length) partHits.set(el.id, hits);
+      }
+    }
     // Most specific only: a container whose content matches inside a child is
     // context (shown as a parent), not a match itself.
     for (let i = 0; i < elements.length; i++) {
@@ -2239,7 +2263,8 @@ function formatSkeleton(data, viewport, context = null, layout = null, full = fa
           lines.push(`${indent}○ [${el.id}] code${lang}${title}${size}`);
           const num = (id) => id.split('.').slice(1).map(Number);
           hits.sort((a, b) => { const x = num(a.id), y = num(b.id); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] ?? -1) - (y[i] ?? -1); if (d) return d; } return 0; });
-          for (const h of hits) lines.push(`${indent}  ○ [${h.id}] ${h.label || 'part'} ★`);
+          for (const h of hits.slice(0, 15)) lines.push(`${indent}  ○ [${h.id}] ${h.label || 'part'} ★`);
+          if (hits.length > 15) lines.push(`${indent}  … ${hits.length - 15} more matching parts (a more specific search narrows them)`);
           continue;
         }
         lines.push(`${indent}○ [${el.id}] code${lang}${title}${size}${isMatch ? ' ★' : ''}`);
