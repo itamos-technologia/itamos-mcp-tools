@@ -236,12 +236,8 @@ async function summarize(prompt, maxTokens = 50) {
 
 async function aiTitleSegments(segments, content) {
   const PROMPT_TPL = 'Read the following text and generate a short descriptive title (5-10 words maximum). Output ONLY the title, nothing else.\n\nText:\n{text}\n\nTitle:';
-  const needsTitle = segments.filter(s =>
-    s._needsAiTitle && (s.endByte - s.startByte) >= AI_TITLE_MIN_CHARS
-  );
-  if (needsTitle.length === 0) return;
   // ITAMOS_POINTERS=embed: the segment's central sentence from the embedder, no summarizer.
-  const { POINTERS_EMBED, embedPointer } = await import('./lib/embed_pointer.js');
+  const { POINTERS_EMBED, embedPointer, imageName } = await import('./lib/embed_pointer.js');
   // A pointer is already ~10 words; words in Greek and other scripts run longer, so it
   // gets more room, and a cut falls on a word boundary rather than mid-word.
   const maxName = POINTERS_EMBED ? 100 : 60;
@@ -250,6 +246,19 @@ async function aiTitleSegments(segments, content) {
     const cut = t.lastIndexOf(' ', maxName - 2);
     return (cut > 0 ? t.slice(0, cut) : t.slice(0, maxName - 2)) + ' …';
   };
+  if (POINTERS_EMBED) {
+    // An image-only paragraph is named as an image (`image "alt"`, `image cowsay.png`),
+    // whatever its length; its full links show when the segment is opened.
+    for (const seg of segments) {
+      if (!seg._needsAiTitle) continue;
+      const img = imageName(content.slice(seg.startByte, seg.endByte));
+      if (img) { seg.name = shorten(img); seg.aiTitled = true; delete seg._needsAiTitle; }
+    }
+  }
+  const needsTitle = segments.filter(s =>
+    s._needsAiTitle && (s.endByte - s.startByte) >= AI_TITLE_MIN_CHARS
+  );
+  if (needsTitle.length === 0) { for (const seg of segments) delete seg._needsAiTitle; return; }
   for (const seg of needsTitle) {
     // The whole paragraph, never cut: the summarizer's context fits it. A text
     // too large for any GPU is refused by the router and keeps its first line.

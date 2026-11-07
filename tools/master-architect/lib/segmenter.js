@@ -1225,9 +1225,11 @@ async function segmentPlainText(content, language, aiTitle) {
       startLine: chunkStart + 1,
       endLine: chunkStart + chunkLines.length,
     };
-    if (!detectedTitle && kind === 'paragraph') {
-      seg._needsAiTitle = true;
-    }
+    // In markdown a chunk starting with '[' is a badge or a link paragraph (kind 'block'
+// is meant for JSON-like text), so it gets a name the same way as a paragraph.
+if (!detectedTitle && (kind === 'paragraph' || (kind === 'block' && language === 'markdown'))) {
+  seg._needsAiTitle = true;
+}
     segments.push(seg);
 
     chunkLines = [];

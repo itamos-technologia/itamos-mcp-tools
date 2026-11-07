@@ -40,6 +40,30 @@ export function shortPointer(s) {
   return words.length > POINTER_WORDS ? cut + ' …' : cut;
 }
 
+// A paragraph that is only images (a picture, a badge, a gallery row) gets a short name
+// saying so: `image "alt"` when the alt text is a short phrase, otherwise the file name
+// (alt text is often code or empty). The full links stay in the segment's text and show
+// when the element is opened, so a page of many images doesn't fill the map with URLs.
+// Returns null when the paragraph has real text besides its images.
+const IMG_RE = /!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g;
+export function imageName(text) {
+  const imgs = [...text.matchAll(IMG_RE)];
+  if (!imgs.length) return null;
+  // What is left without the images and the links wrapped around them.
+  const rest = text.replace(IMG_RE, ' ').replace(/\[\s*\]\([^)]*\)/g, ' ').replace(/[\s[\]()]+/g, ' ').trim();
+  if (words(rest) >= 4) return null;
+  const label = ([, alt, src]) => {
+    const a = (alt || '').replace(/https?:\/\/\S+/g, '').trim();
+    if (a && words(a) >= 1 && words(a) <= 8 && !/[|`$<>{}=]/.test(a)) return `"${a}"`;
+    const file = decodeURIComponent((src.split(/[?#]/)[0].split('/').pop() || src));
+    return file.length > 40 ? file.slice(0, 37) + '…' : file;
+  };
+  if (imgs.length === 1) return `image ${label(imgs[0])}`;
+  const shown = imgs.slice(0, 3).map(label).join(', ');
+  return `${imgs.length} images: ${shown}${imgs.length > 3 ? ', …' : ''}`;
+}
+
+
 // The pointer for a text, or null (embedder off, too big, no usable sentence, or failure).
 export async function embedPointer(text) {
   if (!EMBEDDER_URL || text.length > MAX_CHARS) return null;
