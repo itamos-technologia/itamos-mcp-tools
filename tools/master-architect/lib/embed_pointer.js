@@ -11,12 +11,18 @@ const POINTER_WORDS = 10;
 const MAX_SENTENCES = 40;
 const MAX_CHARS = 8000;   // ~2k tokens: a bigger segment has no central sentence worth naming it by (keeps its own name)
 
+const words = (s) => (String(s || '').match(/[\p{L}\p{N}_]+/gu) || []).length;
+
 export function sentences(text) {
   const out = [];
-  for (const line of text.split(/\n+/)) {
-    for (const s of line.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[]?[A-Z0-9])/)) {
+  // A markdown link keeps only its text; bare URLs are dropped.
+  const clean = text.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/https?:\/\/\S+/g, ' ');
+  // Only a blank line ends a block: text is often wrapped inside a sentence.
+  for (const block of clean.split(/\n\s*\n/)) {
+    for (const s of block.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[]?[A-Z0-9])/)) {
       const t = s.trim();
-      if (t.length >= 15 && t.length <= 600) out.push(t);
+      // A sentence, not a lone link or label: at least 4 words.
+      if (t.length >= 15 && t.length <= 600 && words(t) >= 4) out.push(t);
     }
   }
   if (out.length <= MAX_SENTENCES) return out;

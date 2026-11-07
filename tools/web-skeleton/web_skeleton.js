@@ -139,6 +139,8 @@ const MEANING_Z = parseFloat(process.env.WEB_SKELETON_MEANING_Z || '2.5');   // 
 // Words in a text: short items get no heading context (they would embed as the heading).
 const _words = (s) => (String(s || '').match(/[\p{L}\p{N}_]+/gu) || []).length;
 const EMBED_CONTEXT_MIN_WORDS = 8;
+// A leaf under this many words is not embedded on its own when its parent's text already holds it.
+const EMBED_SHORT_WORDS = 4;
 const MEANING_SPREAD = parseFloat(process.env.WEB_SKELETON_MEANING_SPREAD || '0.1');   // within this of the best match
 const MEANING_MAX = 10;
 // Vector format: 2 = each segment embedded with its section heading as context.
@@ -201,12 +203,16 @@ const POINTER_MAX_SENTENCES = 40;
 const POINTER_MAX_CHARS = 8000;   // ~2k tokens: bigger segments keep their own label
 function _sentences(text) {
   const out = [];
-  // Wiki edit links and footnote marks are page furniture, not part of the sentence.
-  const clean = text.replace(/\[edit\]/gi, ' ').replace(/\[\d+\]/g, '');
-  for (const line of clean.split(/\n+/)) {
-    for (const s of line.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[]?[A-Z0-9])/)) {
+  // Wiki edit links and footnote marks are page furniture, not part of the sentence;
+  // a markdown link keeps only its text ("[dynamic programming](https://…)" → "dynamic programming").
+  const clean = text.replace(/\[edit\]/gi, ' ').replace(/\[\d+\]/g, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/https?:\/\/\S+/g, ' ');
+  // Only a blank line ends a block: docs often wrap lines inside a sentence.
+  for (const block of clean.split(/\n\s*\n/)) {
+    for (const s of block.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[]?[A-Z0-9])/)) {
       const t = s.trim();
-      if (t.length >= 15 && t.length <= 600) out.push(t);
+      // A sentence, not a lone link or label: at least 4 words.
+      if (t.length >= 15 && t.length <= 600 && _words(t) >= 4) out.push(t);
     }
   }
   if (out.length <= POINTER_MAX_SENTENCES) return out;
@@ -252,14 +258,26 @@ async function embedElements(data) {
   const els = data.elements || [];
   const unique = new Map();   // same title + text is embedded once (repeated links, menus)
   let heading = '';           // the section a segment sits in: the last heading before it
-  for (let i = 0; i < els.length; i++) {
+  const parents = [];           // open ancestors: [{ depth, text }]
+let skippedShort = 0;
+for (let i = 0; i < els.length; i++) {
   const el = els[i];
   const hasChildren = i + 1 < els.length && els[i + 1].depth > el.depth;
   const body = ((hasChildren ? el.summary : (data.sections?.[el.id] || el.summary)) || '').trim();
   const label = (el.label || '').trim();
+  while (parents.length && parents[parents.length - 1].depth >= el.depth) parents.pop();
+  const parentText = parents.length ? parents[parents.length - 1].text : '';
+  if (hasChildren) parents.push({ depth: el.depth, text: ((el.summary || '') + ' ' + label).replace(/\s+/g, ' ') });
   if (el.kind === 'heading' && label) heading = label;
   // Controls ("show", "copy", "edit") carry no content: embedded, they only echo the page topic.
   if (el.kind === 'button') continue;
+  // A short leaf (menu entry, link, cell: under 4 words) whose text its parent already
+  // carries is not embedded on its own: the parent's vector covers it. Most of a page's
+  // segments are such items, so this cuts the inputs several times over.
+  if (!hasChildren && el.kind !== 'heading') {
+    const own = (body || label).replace(/\s+/g, ' ').trim();
+    if (own && _words(own) < EMBED_SHORT_WORDS && parentText.includes(own)) { skippedShort++; continue; }
+  }
   // With context, a paragraph under "Hallucination" is embedded as part of that section.
   // Only a real paragraph gets it: a one-word item under the page heading would otherwise
   // be embedded as the heading itself and match every search about the page's topic.
@@ -269,6 +287,9 @@ async function embedElements(data) {
   const key = title + '\u0000' + body;
   if (!unique.has(key)) unique.set(key, { title, body, ids: [] });
   unique.get(key).ids.push(el.id);
+}
+if (process.env.WEB_SKELETON_DEBUG_MEANING === '1') {
+  console.error(`[web_skeleton] embed inputs: ${unique.size} unique of ${els.length} elements (${skippedShort} short items covered by their parent)`);
 }
   const jobs = [...unique.values()];
   try {
