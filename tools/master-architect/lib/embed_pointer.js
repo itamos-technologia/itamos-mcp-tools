@@ -15,11 +15,15 @@ const words = (s) => (String(s || '').match(/[\p{L}\p{N}_]+/gu) || []).length;
 
 export function sentences(text) {
   const out = [];
-  // A markdown link keeps only its text; bare URLs are dropped.
-  const clean = text.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/https?:\/\/\S+/g, ' ');
+  // Not part of a sentence: images (alt text is often code or a badge), bare URLs,
+  // bold/italic marks; a markdown link keeps only its text.
+  const clean = text.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/https?:\/\/\S+/g, ' ')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2');
   // Only a blank line ends a block: text is often wrapped inside a sentence.
   for (const block of clean.split(/\n\s*\n/)) {
-    for (const s of block.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[]?[A-Z0-9])/)) {
+    // A new sentence starts with a capital letter or digit in any script (Greek too).
+    for (const s of block.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[«]?[\p{Lu}\p{N}])/u)) {
       const t = s.trim();
       // A sentence, not a lone link or label: at least 4 words.
       if (t.length >= 15 && t.length <= 600 && words(t) >= 4) out.push(t);

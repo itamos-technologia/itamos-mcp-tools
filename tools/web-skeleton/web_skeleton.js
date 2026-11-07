@@ -141,7 +141,16 @@ const _words = (s) => (String(s || '').match(/[\p{L}\p{N}_]+/gu) || []).length;
 const EMBED_CONTEXT_MIN_WORDS = 8;
 // A leaf under this many words is not embedded on its own when its parent's text already holds it.
 const EMBED_SHORT_WORDS = 4;
+// A segment holding at least this share of its parent's text (and contained in it) is a wrapper's
+// content: the parent's vector already covers it.
+const EMBED_WRAPPER_SHARE = 0.9;
 const MEANING_SPREAD = parseFloat(process.env.WEB_SKELETON_MEANING_SPREAD || '0.1');   // within this of the best match
+// Absolute floor: below it nothing on the page is about the search (0 = off; Qwen3: ~0.45).
+const MEANING_MIN = parseFloat(process.env.WEB_SKELETON_MEANING_MIN || '0');
+// Also a match when its z is within this of the best one (0 = off): several good answers.
+const MEANING_ZDROP = parseFloat(process.env.WEB_SKELETON_MEANING_ZDROP || '0');
+// Fewer segments than this: no z test (one segment always has z = 0).
+const MEANING_SMALL_PAGE = 20;
 const MEANING_MAX = 10;
 // Vector format: 2 = each segment embedded with its section heading as context.
 const EMBED_FORMAT = process.env.WEB_SKELETON_EMBED_CONTEXT === '0' ? 1 : 2;
@@ -203,13 +212,17 @@ const POINTER_MAX_SENTENCES = 40;
 const POINTER_MAX_CHARS = 8000;   // ~2k tokens: bigger segments keep their own label
 function _sentences(text) {
   const out = [];
-  // Wiki edit links and footnote marks are page furniture, not part of the sentence;
-  // a markdown link keeps only its text ("[dynamic programming](https://…)" → "dynamic programming").
+  // Page furniture is not part of a sentence: wiki edit links, footnote marks, images
+  // (their alt text is often code or a badge), bare URLs, bold/italic marks; a markdown
+  // link keeps only its text ("[dynamic programming](https://…)" → "dynamic programming").
   const clean = text.replace(/\[edit\]/gi, ' ').replace(/\[\d+\]/g, '')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/https?:\/\/\S+/g, ' ');
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/https?:\/\/\S+/g, ' ')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2');
   // Only a blank line ends a block: docs often wrap lines inside a sentence.
   for (const block of clean.split(/\n\s*\n/)) {
-    for (const s of block.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[]?[A-Z0-9])/)) {
+    // A new sentence starts with a capital letter or digit in any script (Greek too).
+    for (const s of block.replace(/\s+/g, ' ').split(/(?<=[.!?;])\s+(?=["'(\[«]?[\p{Lu}\p{N}])/u)) {
       const t = s.trim();
       // A sentence, not a lone link or label: at least 4 words.
       if (t.length >= 15 && t.length <= 600 && _words(t) >= 4) out.push(t);
@@ -271,12 +284,15 @@ for (let i = 0; i < els.length; i++) {
   if (el.kind === 'heading' && label) heading = label;
   // Controls ("show", "copy", "edit") carry no content: embedded, they only echo the page topic.
   if (el.kind === 'button') continue;
-  // A short leaf (menu entry, link, cell: under 4 words) whose text its parent already
-  // carries is not embedded on its own: the parent's vector covers it. Most of a page's
-  // segments are such items, so this cuts the inputs several times over.
-  if (!hasChildren && el.kind !== 'heading') {
+  if (el.kind !== 'heading') {
     const own = (body || label).replace(/\s+/g, ' ').trim();
-    if (own && _words(own) < EMBED_SHORT_WORDS && parentText.includes(own)) { skippedShort++; continue; }
+    // A short leaf (menu entry, link, cell: under 4 words) whose text its parent already
+    // carries is not embedded on its own: the parent's vector covers it. Most of a page's
+    // segments are such items, so this cuts the inputs several times over.
+    if (!hasChildren && own && _words(own) < EMBED_SHORT_WORDS && parentText.includes(own)) { skippedShort++; continue; }
+    // A wrapper's only content (a table row's single cell, a div around one paragraph)
+    // is the same text twice: the parent already has it, so it is not embedded again.
+    if (own && own.length >= EMBED_WRAPPER_SHARE * parentText.trim().length && parentText.includes(own)) { skippedShort++; continue; }
   }
   // With context, a paragraph under "Hallucination" is embedded as part of that section.
   // Only a real paragraph gets it: a one-word item under the page heading would otherwise
@@ -406,10 +422,19 @@ for (const [id, vecs] of pageOrder) {
       const byId = new Map(scored.map((m) => [m.id, m]));
       return kept.slice(0, MEANING_MAX).map((id) => ({ ...byId.get(id), checked: true }));
     }
-    return scored
-      .map((m) => ({ ...m, z: (m.score - mean) / sd }))
-      .filter((m) => m.z >= MEANING_Z && m.score >= top - MEANING_SPREAD)
-      .slice(0, MEANING_MAX);
+    // Below MEANING_MIN nothing on the page is about the search: no matches, not the
+// least-bad outliers. A page with few segments has no meaningful spread, so there the
+// z test is skipped. A match also counts when its z is within MEANING_ZDROP of the best
+// one, so a question with many good answers (comments, rows) gets more than one.
+if (top < MEANING_MIN) return [];
+const smallPage = scored.length < MEANING_SMALL_PAGE;
+const topZ = (top - mean) / sd;
+return scored
+  .map((m) => ({ ...m, z: (m.score - mean) / sd }))
+  .filter((m) => m.score >= MEANING_MIN
+    && (smallPage || m.z >= MEANING_Z)
+    && (m.score >= top - MEANING_SPREAD || (MEANING_ZDROP > 0 && !smallPage && m.z >= topZ - MEANING_ZDROP)))
+  .slice(0, MEANING_MAX);
   } catch (e) {
     console.error('[web_skeleton] meaning search skipped:', e.message);
     return null;
@@ -2107,8 +2132,12 @@ function formatSkeleton(data, viewport, context = null, layout = null, full = fa
     if (!matchSet.size && words.length >= 2) { matchSet = pickOwn(t => words.every(w => t.includes(w))); matchMode = 'all words'; }
     if (!matchSet.size && q && !q.includes(' ')) { matchSet = pick(t => t.includes(q)); matchMode = 'word'; }
     if (!matchSet.size && data.meaning?.length) { matchSet = new Set(data.meaning.map((m) => m.id)); matchMode = 'meaning'; }
-    if (!matchSet.size && words.length >= 2) { matchSet = pick(t => words.some(w => t.includes(w))); matchMode = 'any word'; }
-    if (!matchSet.size && words.length) {
+    // The embedder answered and nothing on the page is about the search: say so, rather
+    // than fall back to single common words ("how", "configure") that match noise.
+    const meaningSaidNone = Array.isArray(data.meaning) && data.meaning.length === 0;
+    if (!matchSet.size && meaningSaidNone) matchMode = 'meaning: nothing on this page is about it';
+    if (!matchSet.size && !meaningSaidNone && words.length >= 2) { matchSet = pick(t => words.some(w => t.includes(w))); matchMode = 'any word'; }
+    if (!matchSet.size && !meaningSaidNone && words.length) {
       // Word roots: "installation", "installing" and "installed" all match "install".
       const roots = words.map((w) => w.replace(/(ations?|ments?|ings?|ed|es|s|ly)$/, '')).filter((r) => r.length >= 4);
       if (roots.length) { matchSet = pick(t => roots.some(r => t.includes(r))); matchMode = 'word root'; }
