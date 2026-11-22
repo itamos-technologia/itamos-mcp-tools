@@ -234,7 +234,9 @@ async function summarize(prompt, maxTokens = 50) {
   }
 }
 
-async function aiTitleSegments(segments, content) {
+// opts { filePath, lang }: plain text / markdown with ITAMOS_POINTERS=embed go to lib/text_index.js (title +
+// meaning vectors from one embedder call per segment, cached in the architect DB); everything else as before.
+async function aiTitleSegments(segments, content, opts = null) {
   const PROMPT_TPL = 'Read the following text and generate a short descriptive title (5-10 words maximum). Output ONLY the title, nothing else.\n\nText:\n{text}\n\nTitle:';
   // ITAMOS_POINTERS=embed: the segment's central sentence from the embedder, no summarizer.
   const { POINTERS_EMBED, embedPointer, imageName } = await import('./lib/embed_pointer.js');
@@ -246,6 +248,10 @@ async function aiTitleSegments(segments, content) {
     const cut = t.lastIndexOf(' ', maxName - 2);
     return (cut > 0 ? t.slice(0, cut) : t.slice(0, maxName - 2)) + ' …';
   };
+  if (opts && opts.lang) {
+    const { TEXT_LANGS, indexTextSegments } = await import('./lib/text_index.js');
+    if (TEXT_LANGS.has(opts.lang) && await indexTextSegments(segments, content, { ...opts, shorten })) return;
+  }
   if (POINTERS_EMBED) {
     // An image-only paragraph is named as an image (`image "alt"`, `image cowsay.png`),
     // whatever its length; its full links show when the segment is opened.
@@ -817,7 +823,8 @@ async function loadFresh(filePath, readonly) {
   }
   dbWipePath(filePath);
   if (content === null) content = await fs.readFile(filePath, 'utf8');
-  const { segments, hasParseErrors } = await workerSegmentFile(filePath, content, lang, aiTitleSegments);
+  const { segments, hasParseErrors } = await workerSegmentFile(filePath, content, lang,
+    (segs, text) => aiTitleSegments(segs, text, { filePath: path.resolve(filePath), lang }));
   stabilizeSegmentIds(segments, filePath, content);
   const buf = new Buffer(filePath, lang, segments, content, readonly);
   buf.hasParseErrors = hasParseErrors;
@@ -2728,7 +2735,8 @@ async function opCommit(buffer) {
     // claims (inserted segments carry kind='inserted' until this step names them).
     let segs = buffer.segments;
     try {
-      const reseg = await workerSegmentFile(buffer.path, finalText, buffer.language, aiTitleSegments);
+      const reseg = await workerSegmentFile(buffer.path, finalText, buffer.language,
+        (segs, text) => aiTitleSegments(segs, text, { filePath: path.resolve(buffer.path), lang: buffer.language }));
       if (reseg && reseg.segments && reseg.segments.length) {
         // Same stable ids as every read gives for these bytes.
         segs = stabilizeSegmentIds(reseg.segments, buffer.path, finalText);

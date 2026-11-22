@@ -296,6 +296,8 @@ import { createHash } from 'node:crypto';
 import { getDb } from '../tools/master-architect/lib/db.js';
 import { storeFileContent } from '../tools/master-architect/lib/editor/architect-link.js';
 import { reindexFile } from '../tools/master-architect/lib/scan.js';
+import { segmentFile } from '../tools/master-architect/lib/segmenter.js';
+import { textLangOf, textIndexOn, textIndexFresh, indexTextSegments, textMeaningSearch } from '../tools/master-architect/lib/text_index.js';
 
 // Parameters the model sees. commit, diff, discard and verify acted on a
 // pending edit; with every edit validated and saved in the same call there is
@@ -511,7 +513,7 @@ async function projectSearch(project, term, ctx) {
   const db = getDb();
   const PER_FILE = 8, TOTAL = 60;
   const files = db.prepare(
-    "SELECT address, rel_path, abs_path FROM files WHERE project_id = ? AND present_on_disk = 1 AND category != 'opaque_binary'"
+    "SELECT address, rel_path, abs_path, language FROM files WHERE project_id = ? AND present_on_disk = 1 AND category != 'opaque_binary'"
   ).all(project.id).sort((a, b) => a.address.localeCompare(b.address, undefined, { numeric: true }));
   const q = term.toLowerCase();
   const nameHits = files.filter((f) => path.basename(f.rel_path).toLowerCase().includes(q))
@@ -551,11 +553,51 @@ async function projectSearch(project, term, ctx) {
     results.push({ file: `${f.address} ${path.basename(f.rel_path)}`, hits: keep,
                    ...(all.length > keep.length ? { more_in_this_file: all.length - keep.length } : {}) });
   }
+  // Meaning hits in text files (plain text, markdown): a file not indexed for its current content is indexed
+  // now (titles + vectors, lib/text_index.js), then the search words are matched by meaning. A hit that the
+  // word search already listed is marked "+ meaning"; the others are added after the word hits of their file.
+  let meaningCount = 0;
+  if (textIndexOn()) {
+    const textFiles = files.filter((f) => textLangOf(f.language));
+    const shorten = (t) => {
+      if (t.length <= 100) return t;
+      const cut = t.lastIndexOf(' ', 98);
+      return (cut > 0 ? t.slice(0, cut) : t.slice(0, 98)) + ' …';
+    };
+    for (const f of textFiles) {
+      let content;
+      try { content = fs.readFileSync(f.abs_path, 'utf8'); } catch { continue; }
+      if (textIndexFresh(f.abs_path, content)) continue;
+      try {
+        const lang = textLangOf(f.language);
+        await segmentFile(f.abs_path, content, lang,
+          (segs, text) => indexTextSegments(segs, text, { filePath: f.abs_path, lang, shorten }));
+      } catch (e) { console.error('[read_file] text index:', e.message); }
+    }
+    let meaning = [];
+    try { meaning = await textMeaningSearch(textFiles.map((f) => f.abs_path), term); }
+    catch (e) { console.error('[read_file] meaning search skipped:', e.message); }
+    meaningCount = meaning.length;
+    const byPath = new Map(files.map((f) => [f.abs_path, f]));
+    const byKey = new Map(results.map((r) => [r.file, r]));
+    for (const m of meaning) {
+      const f = byPath.get(m.abs_path);
+      if (!f) continue;
+      const key = `${f.address} ${path.basename(f.rel_path)}`;
+      const coord = `${f.address}.${m.address}`;
+      let r = byKey.get(key);
+      if (!r) { r = { file: key, hits: [] }; results.push(r); byKey.set(key, r); filesWithHits++; }
+      const i = r.hits.findIndex((h) => h.startsWith(`${coord}  `));
+      if (i >= 0) r.hits[i] += '  (+ meaning)';
+      else r.hits.push(`${coord}  ${m.kind} ${m.title}  (meaning, lines ${m.line_start}-${m.line_end})`);
+    }
+  }
   return {
     project: project.name,
     search: term,
     ...(nameHits.length ? { file_names: nameHits } : {}),
     files_with_hits: filesWithHits,
+    ...(meaningCount ? { meaning_hits: meaningCount } : {}),
     results,
     ...(truncated ? { note: `showing ${results.length} of ${filesWithHits} files: use a more specific word` } : {}),
     next: results.length

@@ -1167,6 +1167,83 @@ function promoteBannerSections(segments, source) {
 // aiTitle is an optional injected async hook (segments, content) => void that
 // can rename untitled paragraph segments. Defaults to a no-op so the worker is
 // self-contained; read_file injects its ollama-backed titler for parity.
+// ── Long text chunks ────────────────────────────────────────────────────────────────────────────────────────
+// A plain-text / markdown chunk over the embedder's piece limit (a solid block: no blank line or heading to split
+// on) becomes several adjacent segments, cut at sentence ends, so every part is one embedding (one vector, one
+// title) and one readable, editable segment. No tokenizer here: tokens are estimated per character class
+// (measured with the Qwen3 tokenizer): ASCII letter runs ~1 token per 5 letters, digits and ASCII symbols 1 each
+// (numbers are split into single digits; code is mostly symbols), non-ASCII
+// letters 1.1 each (Greek is split almost per letter). Target 100 tokens under the embedder's piece limit.
+const SPLIT_TOKENS = parseInt(process.env.ITAMOS_EMBED_PIECE_TOKENS || '1800', 10) - 100;
+function _estTokens(s) {
+  let t = 0;
+  for (const m of s.matchAll(/[A-Za-z]+|[0-9]|[!-/:-@[-`{-~]|[^\x00-\x7F\s]/g)) {
+    const w = m[0];
+    if (w.charCodeAt(0) > 0x7f) t += 1.1;          // non-ASCII letter
+    else if (/[A-Za-z]/.test(w)) t += Math.ceil(w.length / 5);   // ASCII letter run
+    else t += 1;                                     // digit, '_' or other ASCII symbol
+  }
+  return t;
+}
+// Sentence end: punctuation (closing quotes/brackets allowed), whitespace, and the next sentence does not start
+// with a lowercase letter. Cut position = after the whitespace.
+const SENTENCE_END = /[.!?…;。]["'”’»)\]]*\s+(?!\p{Ll})/gu;
+
+function _windowEnd(text, start) {
+  // largest end with estTokens(text[start, end)) <= SPLIT_TOKENS (every token covers <= 8 characters here,
+  // so start + 8 * SPLIT_TOKENS bounds the search)
+  let lo = start, hi = Math.min(text.length, start + 8 * SPLIT_TOKENS);
+  if (_estTokens(text.slice(start, hi)) <= SPLIT_TOKENS) return hi;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (_estTokens(text.slice(start, mid)) <= SPLIT_TOKENS) lo = mid; else hi = mid - 1;
+  }
+  return Math.max(lo, start + 1);
+}
+
+function _cutIn(win, isCode) {
+  const minCut = Math.floor(win.length * 0.3);   // never a tiny first part
+  if (!isCode) {
+    let cut = -1;
+    for (const m of win.matchAll(SENTENCE_END)) if (m.index + m[0].length >= minCut) cut = m.index + m[0].length;
+    if (cut > 0 && cut < win.length) return cut;
+  }
+  const nl = win.lastIndexOf('\n');
+  if (nl >= minCut) return nl + 1;
+  if (!isCode) {
+    const sp = win.lastIndexOf(' ');
+    if (sp >= minCut) return sp + 1;
+  }
+  return win.length;   // hard cut
+}
+
+function splitLongSegment(seg, content) {
+  const text = content.slice(seg.startByte, seg.endByte);
+  if (_estTokens(text) <= SPLIT_TOKENS) return [seg];
+  const isCode = seg.kind === 'code_block';
+  const ranges = [];
+  let start = 0;
+  while (_estTokens(text.slice(start)) > SPLIT_TOKENS) {
+    const end = _windowEnd(text, start);
+    const cut = _cutIn(text.slice(start, end), isCode);
+    ranges.push([start, start + cut]);
+    start += cut;
+  }
+  if (start < text.length) ranges.push([start, text.length]);
+  return ranges.map(([a, b], k) => {
+    const from = seg.startByte + a, to = seg.startByte + b;
+    if (k === 0) return { ...seg, endByte: to, endLine: byteToLine(content, to - 1) };
+    const part = content.slice(from, to);
+    const first = (part.split('\n').find((l) => l.trim().length > 0) || '').trim();
+    const name = first.length > 60 ? first.slice(0, 57) + '...' : (first || '(blank)');
+    const kind = seg.kind === 'heading' ? 'paragraph' : seg.kind;   // only the first part carries the heading line
+    const out = { id: freshId(), kind, name, startByte: from, endByte: to,
+                  startLine: byteToLine(content, from), endLine: byteToLine(content, to - 1) };
+    if (kind !== 'code_block') out._needsAiTitle = true;
+    return out;
+  });
+}
+
 async function segmentPlainText(content, language, aiTitle) {
   const lines = content.split('\n');
   const segments = [];
@@ -1174,8 +1251,11 @@ async function segmentPlainText(content, language, aiTitle) {
   let chunkStart = 0;
   let cursor = 0;
 
+  // A heading is a short line: a longer one (a solid block that starts with "# ") is a paragraph.
+  const HEADING_MAX = 200;
   function detectTitle(text) {
     const trimmed = text.trim();
+    if (trimmed.length > HEADING_MAX) return null;
     // Markdown heading
     const mdMatch = trimmed.match(/^#{1,6}\s+(.+)/);
     if (mdMatch) return mdMatch[1].trim();
@@ -1201,9 +1281,9 @@ async function segmentPlainText(content, language, aiTitle) {
     // Detect kind
     let kind = 'paragraph';
     const trimFirst = firstLine.trim();
-    if (/^#{1,6}\s/.test(trimFirst)) kind = 'heading';
+    if (/^#{1,6}\s/.test(trimFirst) && trimFirst.length <= HEADING_MAX) kind = 'heading';
     else if (trimFirst === trimFirst.toUpperCase() && trimFirst.length >= 4 && /[A-Z]/.test(trimFirst)) kind = 'heading';
-    else if (/^[\d.]+\s/.test(trimFirst)) kind = 'section';
+    else if (/^[\d.]+\s/.test(trimFirst) && trimFirst.length <= HEADING_MAX) kind = 'section';
     else if (/^[-*+]\s/.test(trimFirst) || /^\d+\.\s/.test(trimFirst)) kind = 'list';
     else if (trimFirst.startsWith('{') || trimFirst.startsWith('[')) kind = 'block';
     else if (trimFirst.includes(':') && trimFirst.indexOf(':') < 30 && language === 'yaml') kind = 'mapping';
@@ -1258,6 +1338,13 @@ if (!detectedTitle && (kind === 'paragraph' || (kind === 'block' && language ===
     }
   }
   flushChunk();
+
+  // Plain text / markdown: chunks over the embedder's limit are cut into parts at sentence ends (see above).
+  if (language === 'plaintext' || language === 'markdown') {
+    const split = segments.flatMap((seg) => splitLongSegment(seg, content));
+    segments.length = 0;
+    segments.push(...split);
+  }
 
   // Cover every byte, same rule as walkSegments: each space between
   // segments becomes its own 'whitespace' segment (hidden in skeletons), so

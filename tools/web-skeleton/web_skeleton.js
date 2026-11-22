@@ -38,6 +38,8 @@ import { logCost } from '../../mcp_tools/lib/cost_log.js';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { annotateCode, codeOutline, parseCodeAddress, readCode } from './code_view.js';
+import { getDb } from '../master-architect/lib/db.js';
+import { pickMeaningMatches } from '../master-architect/lib/text_index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -463,15 +465,8 @@ for (const [id, vecs] of pageOrder) {
 // least-bad outliers. A page with few segments has no meaningful spread, so there the
 // z test is skipped. A match also counts when its z is within MEANING_ZDROP of the best
 // one, so a question with many good answers (comments, rows) gets more than one.
-if (top < MEANING_MIN) return [];
-const smallPage = scored.length < MEANING_SMALL_PAGE;
-const topZ = (top - mean) / sd;
-return scored
-  .map((m) => ({ ...m, z: (m.score - mean) / sd }))
-  .filter((m) => m.score >= MEANING_MIN
-    && (smallPage || m.z >= MEANING_Z)
-    && (m.score >= top - MEANING_SPREAD || (MEANING_ZDROP > 0 && !smallPage && m.z >= topZ - MEANING_ZDROP)))
-  .slice(0, MEANING_MAX);
+// (the selection rule is shared with read_file's text search: lib/text_index.js)
+return pickMeaningMatches(scored, MEANING_MAX);
   } catch (e) {
     console.error('[web_skeleton] meaning search skipped:', e.message);
     return null;
@@ -899,43 +894,40 @@ const CACHE_TTL = 300000; // 5 minutes
 
 function _slotKey(url) { return (globalThis.__sandboxCtx?.getStore?.()?.slotDir || '') + '|' + url; }
 
-// In the sandbox each slot keeps its own small page cache ON DISK, inside the
-// slot (wiped with it): SLOT_CACHE_PAGES pages, no expiry. Outside the sandbox
-// the in-memory cache below is used unchanged.
-const SLOT_CACHE_PAGES = 3;
+// In the sandbox each slot keeps its page cache (skeleton, sections, meaning vectors) in its own architect DB
+// (<slot>/.architect.db, table web_pages, wiped with the slot): SLOT_CACHE_PAGES pages, no expiry.
+// Outside the sandbox the in-memory cache below is used unchanged.
+const SLOT_CACHE_PAGES = parseInt(process.env.WEB_SKELETON_SLOT_PAGES || '50', 10);
+const _webDbReady = new WeakSet();
+function _webDb() {
+  const d = getDb();   // the slot's architect DB (sandbox context)
+  if (!_webDbReady.has(d)) {
+    d.exec('CREATE TABLE IF NOT EXISTS web_pages (url TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, data TEXT NOT NULL)');
+    _webDbReady.add(d);
+  }
+  return d;
+}
 function _slot() { return globalThis.__sandboxCtx?.getStore?.()?.slotDir || null; }
 function _slotCacheDir(slot) { return join(slot, '.web_cache'); }
-function _slotCacheFile(slot, url) {
-  return join(_slotCacheDir(slot), createHash('sha1').update(url).digest('hex') + '.json');
-}
-// Cached pages of a slot, oldest first: [{ file, url, timestamp }]
+// Cached pages of a slot, oldest first: [{ url, timestamp }]
 function _slotCacheList(slot) {
-  const dir = _slotCacheDir(slot);
-  let names = [];
-  try { names = readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return []; }
-  const out = [];
-  for (const f of names) {
-    try {
-      const d = JSON.parse(readFileSync(join(dir, f), 'utf8'));
-      out.push({ file: join(dir, f), url: d.url, timestamp: d.timestamp || 0 });
-    } catch {}
-  }
-  return out.sort((a, b) => a.timestamp - b.timestamp);
+  try {
+    return _webDb().prepare('SELECT url, timestamp FROM web_pages ORDER BY timestamp ASC').all();
+  } catch { return []; }
 }
 const _evicted = new Map();   // slot -> url dropped from the cache by the last render
 
 function cacheSet(url, data) {
   const slot = _slot();
   if (slot) {
-    mkdirSync(_slotCacheDir(slot), { recursive: true });
-    const file = _slotCacheFile(slot, url);
-    const tmp = file + '.tmp';
-    writeFileSync(tmp, JSON.stringify({ ...data, url, timestamp: Date.now() }));
-    renameSync(tmp, file);
-    const pages = _slotCacheList(slot).filter((e) => e.file !== file);
+    const d = _webDb();
+    const ts = Date.now();
+    d.prepare('INSERT OR REPLACE INTO web_pages (url, timestamp, data) VALUES (?, ?, ?)')
+      .run(url, ts, JSON.stringify({ ...data, url, timestamp: ts }));
+    const pages = _slotCacheList(slot).filter((e) => e.url !== url);
     while (pages.length > SLOT_CACHE_PAGES - 1) {
       const old = pages.shift();
-      try { unlinkSync(old.file); } catch {}
+      d.prepare('DELETE FROM web_pages WHERE url = ?').run(old.url);
       _evicted.set(slot, old.url);
     }
     return;
@@ -983,7 +975,10 @@ function posTag(el) {
 function cacheGet(url) {
   const slot = _slot();
   if (slot) {
-    try { return JSON.parse(readFileSync(_slotCacheFile(slot, url), 'utf8')); } catch { return null; }
+    try {
+      const row = _webDb().prepare('SELECT data FROM web_pages WHERE url = ?').get(url);
+      return row ? JSON.parse(row.data) : null;
+    } catch { return null; }
   }
   url = _slotKey(url);
   const entry = _pageCache.get(url);
@@ -1096,7 +1091,7 @@ async function withRender(fn) {
   const limitError = () => {
     const log = _recentRenders(slot);
     const wait = Math.max(1, Math.ceil((RENDER_WINDOW_MS - (Date.now() - log[0])) / 1000));
-    const cached = _slotCacheList(slot).map((e) => e.url);
+    const cached = _slotCacheList(slot).map((e) => e.url).slice(-10).reverse();   // the 10 most recent
     return new Error(`Render limit reached: ${RENDER_LIMIT} new pages per ${RENDER_WINDOW_MS / 60000} minutes. `
       + `The next one is available in ${wait}s.`
       + (cached.length ? ` Pages you can still read without limit (read action): ${cached.join(', ')}` : ''));
