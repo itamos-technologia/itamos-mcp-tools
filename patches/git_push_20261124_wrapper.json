@@ -1,0 +1,9 @@
+{
+  "file": "/tank/projects/mcp-sandbox-public/sandbox_tools/git.js",
+  "edits": [
+    {"old": "    + 'status lists changed files; commit saves your work. clone defaults to the sandbox root when dir is omitted; pass the same dir to status/commit afterwards.',", "new": "    + 'status lists changed files; commit saves your work; push sends your commits back to the private share the repo came from (owner only). '\n    + 'clone defaults to the sandbox root when dir is omitted; pass the same dir to status/commit/push afterwards.',"},
+    {"old": "    action:  z.string().describe('clone = pull and map a repo (runs in the background); status = changed files; commit = save your work'),", "new": "    action:  z.string().describe('clone = pull and map a repo (runs in the background); status = changed files; commit = save your work; push = send commits to the private share (owner only)'),"},
+    {"old": "    if (!['clone', 'status', 'commit'].includes(action)) {\n      return { isError: true, content: [{ type: 'text', text: `unknown action: ${action} (clone, status or commit)` }] };\n    }", "new": "    if (!['clone', 'status', 'commit', 'push'].includes(action)) {\n      return { isError: true, content: [{ type: 'text', text: `unknown action: ${action} (clone, status, commit or push)` }] };\n    }"},
+    {"old": "    if (action === 'clone') return engine.handler(args, ctx);\n", "new": "    if (action === 'clone') return engine.handler(args, ctx);\n    if (action === 'push') {   // GIT_PUSH_20261124\n      const r = await engine.handler(args, ctx);\n      if (r.isError) return { ...r, structuredContent: { view: 'error', action, error: textOf(r) } };\n      return { ...r, structuredContent: { ...(r.structuredContent || { view: 'push' }), dir: args.dir || '.' } };\n    }\n"}
+  ]
+}

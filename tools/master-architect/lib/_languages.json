@@ -248,8 +248,8 @@
   },
   ".md": {
     "language": "markdown",
-    "parser": null,
-    "opaque": true,
+    "parser": "markdown.js",
+    "opaque": false,
     "binary": false
   },
   ".rst": {
@@ -288,10 +288,16 @@
     "opaque": true,
     "binary": false
   },
-  ".xml": {
-    "language": "xml",
+  ".cmake": {
+    "language": "cmake",
     "parser": null,
     "opaque": true,
+    "binary": false
+  },
+  ".xml": {
+    "language": "xml",
+    "parser": "xml.js",
+    "opaque": false,
     "binary": false
   },
   ".html": {

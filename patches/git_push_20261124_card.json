@@ -1,0 +1,6 @@
+{
+  "file": "/tank/projects/mcp-sandbox-public/ui/clone-progress.html",
+  "edits": [
+    {"old": "    if (s.view === 'error') {\n      show(); bars.hidden = true;", "new": "    if (s.view === 'push') {   // GIT_PUSH_20261124\n      return renderList(s.upToDate ? 'Already up to date' : `Pushed ${s.branch || ''}`.trim(),\n                        s.dir && s.dir !== '.' ? s.dir : '', []);\n    }\n    if (s.view === 'error') {\n      show(); bars.hidden = true;"}
+  ]
+}

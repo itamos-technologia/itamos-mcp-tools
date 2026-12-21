@@ -742,19 +742,26 @@ function walkSegments(rootNode, source) {
     // -> sub-segment their block body so a file wholly wrapped in a single
     // `if(!loaded){...}` / loop / try doesn't collapse to one giant segment.
     // 40-line threshold keeps small wrappers atomic.
+    // BRANCH_SEGMENTS_20261121: if/try/loop with elif/else/except/catch/finally get one
+    // child per branch; Python `block` / C `compound_statement` bodies and Python
+    // with_statement are recognised here too (were JS statement_block only).
     if (!seg.children) {
       const WRAPPER_TYPES = new Set([
         'if_statement', 'for_statement', 'for_in_statement', 'while_statement',
         'do_statement', 'try_statement', 'switch_statement',
-        'lexical_declaration', 'variable_declaration',
+        'lexical_declaration', 'variable_declaration', 'with_statement',
       ]);
       if (WRAPPER_TYPES.has(c.type)) {
         const wLineSpan = (c.endPosition.row - c.startPosition.row) + 1;
         if (wLineSpan > LARGE_FN_THRESHOLD) {
+          const branches = branchSegments(c, source);
+          if (branches) seg.children = branches;
+        }
+        if (!seg.children && wLineSpan > LARGE_FN_THRESHOLD) {
           const meaningfulW = (blk) => (blk.namedChildren || []).filter(k => k.type !== 'comment').length;
           const collectBlocksW = (node, depth, acc) => {
             if (!node || depth > 10) return acc;
-            if (node.type === 'statement_block') acc.push(node);
+            if (node.type === 'statement_block' || node.type === 'compound_statement' || node.type === 'block') acc.push(node);
             for (const k of (node.namedChildren || [])) collectBlocksW(k, depth + 1, acc);
             return acc;
           };
@@ -769,11 +776,10 @@ function walkSegments(rootNode, source) {
       }
     }
     if (c.type === 'decorated_definition') {
-      const inner = c.namedChildren.find(n => n.type === 'class_definition');
-      if (inner) {
-        const body = inner.childForFieldName('body');
-        if (body) seg.children = walkClassBody(body, source);
-      }
+      // DECORATED_DEFS_20261121: decorated classes (as before) and now decorated
+      // module-level functions too, split from the same 25-line threshold as plain ones.
+      const kidsD = decoratedChildren(c, source, 25);
+      if (kidsD && kidsD.length > 0) seg.children = kidsD;
     }
     // Top-level HTML <script> with inline JS → nest its JS segments.
     if (!seg.children && c.type === 'script_element') {
@@ -886,6 +892,136 @@ function byteToLine(source, byteIdx) {
   if (byteIdx <= 0) return 1;
   return source.slice(0, byteIdx).split('\n').length;
 }
+// BRANCH_SEGMENTS_20261121: if/elif/else, try/except/else/finally (try/catch/finally)
+// and Python loop-else bodies become one child segment per branch, so every branch
+// can be read and edited by coordinate. Before this, a large if/try only exposed the
+// statements of its FIRST block: elif/else/except bodies were not addressable at all.
+// Used only when the statement really has 2+ branches, so a plain if/try keeps its
+// old layout (and its coordinates). Children are contiguous (whitespace between
+// branches becomes 'whitespace' segments), which keeps prefix/suffix editing intact.
+const BLOCK_TYPES = new Set(['block', 'statement_block', 'compound_statement']);
+const CLAUSE_TYPES = new Set([
+  'elif_clause', 'else_clause', 'except_clause', 'except_group_clause',
+  'finally_clause', 'catch_clause',
+]);
+function directBlock(node) {
+  if (!node) return null;
+  if (BLOCK_TYPES.has(node.type)) return node;
+  return (node.namedChildren || []).find(k => BLOCK_TYPES.has(k.type)) || null;
+}
+function headerName(source, startByte, endByte) {
+  const first = source.slice(startByte, endByte).split('\n')[0].trim();
+  return first.length > 90 ? first.slice(0, 87) + '...' : first;
+}
+function branchParts(node, source) {
+  const t = node.type;
+  const parts = [];
+  // ELSE_IF_FLAT_20261121: JS/C `else if (...) {...}` is an else_clause holding a nested
+  // if_statement. The chain is flattened into else_if_branch parts at the same level
+  // (like Python elif) instead of nesting else_clause > if_statement > if_branch.
+  // Each part ends where the next starts, so the parts stay ordered and contiguous.
+  const addClauses = (owner) => {
+    for (const k of (owner.namedChildren || [])) {
+      if (!CLAUSE_TYPES.has(k.type)) continue;
+      const body = directBlock(k);
+      const nestedIf = body ? null : (k.namedChildren || []).find(x => x.type === 'if_statement') || null;
+      if (nestedIf) {
+        const nBody = directBlock(nestedIf.childForFieldName('consequence'));
+        if (nBody) {
+          parts.push({ kind: 'else_if_branch', start: k.startIndex, end: nBody.endIndex,
+                       name: headerName(source, k.startIndex, k.endIndex), body: nBody, nestedIf: null });
+          addClauses(nestedIf);          // its own else if / else, same level
+          continue;
+        }
+        // `else if (x) stmt;` without braces: keep the nested if as one child (old layout)
+      }
+      parts.push({ kind: k.type, start: k.startIndex, end: k.endIndex,
+                   name: headerName(source, k.startIndex, k.endIndex), body, nestedIf });
+    }
+  };
+  if (t === 'if_statement') {
+    const cons = node.childForFieldName('consequence');
+    const body = directBlock(cons);
+    if (!body) return null;
+    parts.push({ kind: 'if_branch', start: body.startIndex, end: body.endIndex,
+                 name: headerName(source, node.startIndex, node.endIndex), body, nestedIf: null });
+    addClauses(node);
+  } else if (t === 'try_statement') {
+    const body = directBlock(node.childForFieldName('body')) || directBlock(node);
+    if (!body) return null;
+    parts.push({ kind: 'try_body', start: body.startIndex, end: body.endIndex,
+                 name: headerName(source, node.startIndex, node.endIndex), body, nestedIf: null });
+    addClauses(node);
+  } else if (t === 'for_statement' || t === 'while_statement' || t === 'for_in_statement') {
+    if (!(node.namedChildren || []).some(k => k.type === 'else_clause')) return null;   // Python loop-else only
+    const body = directBlock(node.childForFieldName('body'));
+    if (!body) return null;
+    parts.push({ kind: 'loop_body', start: body.startIndex, end: body.endIndex,
+                 name: headerName(source, node.startIndex, node.endIndex), body, nestedIf: null });
+    addClauses(node);
+  } else {
+    return null;
+  }
+  return parts.length >= 2 ? parts : null;
+}
+function branchSegments(node, source) {
+  const parts = branchParts(node, source);
+  if (!parts) return null;
+  const out = [];
+  let cursor = parts[0].start;
+  for (const p of parts) {
+    if (cursor < p.start) {
+      const text = source.slice(cursor, p.start);
+      out.push({
+        id: freshId(), kind: /^\s*$/.test(text) ? 'whitespace' : 'gap', name: '(blank)',
+        startByte: cursor, endByte: p.start,
+        startLine: byteToLine(source, cursor), endLine: byteToLine(source, p.start - 1),
+      });
+    }
+    const seg = {
+      id: freshId(), kind: p.kind, name: p.name,
+      startByte: p.start, endByte: p.end,
+      startLine: byteToLine(source, p.start), endLine: byteToLine(source, p.end - 1),
+    };
+    if (p.body) {
+      const meaningful = (p.body.namedChildren || []).filter(k => k.type !== 'comment').length;
+      if (meaningful >= 2) {
+        const kids = walkClassBody(p.body, source);
+        if (kids && kids.length >= 2) seg.children = kids;
+      }
+    } else if (p.nestedIf) {
+      // `else if`: the nested if is this branch's single child, itself split per branch
+      const nested = {
+        id: freshId(), kind: 'if_statement', name: headerName(source, p.nestedIf.startIndex, p.nestedIf.endIndex),
+        startByte: p.nestedIf.startIndex, endByte: p.nestedIf.endIndex,
+        startLine: byteToLine(source, p.nestedIf.startIndex), endLine: byteToLine(source, p.nestedIf.endIndex - 1),
+      };
+      const kids = branchSegments(p.nestedIf, source);
+      if (kids) nested.children = kids;
+      seg.children = [nested];
+    }
+    out.push(seg);
+    cursor = p.end;
+  }
+  return out;
+}
+// DECORATED_DEFS_20261121: @decorator + def/class. The definition inside is split like an
+// undecorated one (methods/functions over the size threshold, classes always).
+function decoratedChildren(node, source, fnThreshold) {
+  if (node.type !== 'decorated_definition') return null;
+  const inner = node.childForFieldName('definition')
+    || (node.namedChildren || []).find(n => n.type === 'function_definition' || n.type === 'class_definition');
+  if (!inner) return null;
+  const body = inner.childForFieldName('body');
+  if (!body) return null;
+  if (inner.type === 'class_definition') return walkClassBody(body, source);
+  if (inner.type === 'function_definition') {
+    const lineSpan = (inner.endPosition.row - inner.startPosition.row) + 1;
+    if (lineSpan > fnThreshold) return walkClassBody(body, source);
+  }
+  return null;
+}
+
 
 function walkClassBody(bodyNode, source) {
   // Mirror of walkSegments for class bodies. Same gap-aware and banner-aware behavior.
@@ -1030,6 +1166,12 @@ function walkClassBody(bodyNode, source) {
         if (body) innerSeg.children = walkClassBody(body, source);
       }
     }
+    // DECORATED_DEFS_20261121: @classmethod / @staticmethod / @property methods and
+    // decorated nested classes were never split (a 90 KB @staticmethod came back as one block).
+    if (!innerSeg.children && c.type === 'decorated_definition') {
+      const kidsD = decoratedChildren(c, source, LARGE_METHOD_THRESHOLD);
+      if (kidsD && kidsD.length > 0) innerSeg.children = kidsD;
+    }
     // Large expression_statements with callbacks → break down the callback body
     // Handles: obj.addEventListener('event', function() { ... }), obj.on('x', () => { ... })
     if (c.type === 'expression_statement' && !innerSeg.children) {
@@ -1056,6 +1198,8 @@ function walkClassBody(bodyNode, source) {
     // WRAPPER_THRESHOLD (15 lines) keeps small wrappers atomic.
     // C family: blocks are compound_statement, C++ adds for_range_loop.
     // Python (and Go/Rust/Java): bodies are `block`; Python adds with_statement.
+    // BRANCH_SEGMENTS_20261121: an if/try/loop with elif/else/except/catch/finally
+    // clauses gets one child per branch (branchSegments) instead of only its first block.
     if (!innerSeg.children) {
       const WRAPPER_TYPES = new Set([
         'if_statement', 'for_statement', 'for_in_statement', 'while_statement',
@@ -1066,6 +1210,10 @@ function walkClassBody(bodyNode, source) {
       if (WRAPPER_TYPES.has(c.type)) {
         const wLineSpan = (c.endPosition.row - c.startPosition.row) + 1;
         if (wLineSpan > WRAPPER_THRESHOLD) {
+          const branches = branchSegments(c, source);
+          if (branches) innerSeg.children = branches;
+        }
+        if (!innerSeg.children && wLineSpan > WRAPPER_THRESHOLD) {
           const meaningfulW = (blk) => (blk.namedChildren || []).filter(k => k.type !== 'comment').length;
           const collectBlocksW = (node, depth, acc) => {
             if (!node || depth > 10) return acc;
@@ -1395,6 +1543,31 @@ function getCharOffset(content, lineIndex) {
 
 // MAIN ENTRY. Identical contract to read_file's original segmentFile, plus an
 // optional aiTitle hook forwarded to the plaintext path.
+// CHILD_GAPS_20261124: nested children must cover their parent gap-free too. CSS declarations and HTML
+// child elements came without the whitespace between them, so prefix + children + suffix lost every
+// "; " and newline between siblings: a save stripped them, and line-based views (labelled_code) drifted.
+// Each space between two siblings becomes a hidden 'whitespace' (or 'gap') child, as at the top level.
+function fillChildGaps(list, source) {
+  for (const seg of list) {
+    if (!seg.children || seg.children.length === 0) continue;
+    const filled = [];
+    let prev = null;
+    for (const c of seg.children) {
+      if (prev && c.startByte > prev.endByte) {
+        const text = source.slice(prev.endByte, c.startByte);
+        const blank = /^\s*$/.test(text);
+        filled.push({ id: freshId(), kind: blank ? 'whitespace' : 'gap', name: blank ? '(blank)' : '(gap)',
+                      startByte: prev.endByte, endByte: c.startByte,
+                      startLine: byteToLine(source, prev.endByte), endLine: byteToLine(source, c.startByte - 1) });
+      }
+      filled.push(c);
+      prev = c;
+    }
+    seg.children = filled;
+    fillChildGaps(seg.children, source);
+  }
+}
+
 async function segmentFile(filePath, content, language, aiTitle) {
   // Config files (nginx, systemd, YAML, JSON, sshd_config, fstab, ...) get
   // structure-aware segments instead of the blank-line paragraph splitter.
@@ -1428,6 +1601,7 @@ async function segmentFile(filePath, content, language, aiTitle) {
     _commentParser = prevCommentParser;
   }
   const segs = promoteBannerSections(flat, content);
+  fillChildGaps(segs, content);   // CHILD_GAPS_20261124
   return { segments: segs, hasParseErrors: tree.rootNode.hasError };
 }
 
@@ -1468,6 +1642,23 @@ async function parseTreeAsync(content, language, filePath) {
   return { tree, rootNode: tree.rootNode, hasParseErrors: tree.rootNode.hasError };
 }
 
+// FASTPARSE_20261119: the scan's parse. Same grammar choice as parseTreeAsync (dialect
+// grammars by extension), but ONE plain parse: no macro-masking search. The scan only
+// needs the map (segments for topology/search, imports); read_file segments with the
+// full masking when a file is opened. llama.cpp: segments identical in 97% of C/C++
+// files, 10x faster.
+function parseTreeFast(content, language, filePath) {
+  if (['plaintext', 'markdown', 'json', 'yaml', 'toml', 'ini', 'env'].includes(language)) {
+    return { tree: null, rootNode: null, hasParseErrors: false, plaintext: true };
+  }
+  const parser = grammarParser(filePath, language) || getParser(language);
+  if (!parser) {
+    throw new Error(`No tree-sitter parser available for language: ${language}.`);
+  }
+  const tree = parser.parse(content);
+  return { tree, rootNode: tree.rootNode, hasParseErrors: tree.rootNode.hasError };
+}
+
 
 function resetSegIds() { _segId = 0; }
 
@@ -1475,6 +1666,7 @@ export {
   segmentFile,
   parseTree,
   parseTreeAsync,
+  parseTreeFast,
   segmentPlainText,
   walkSegments,
   walkClassBody,

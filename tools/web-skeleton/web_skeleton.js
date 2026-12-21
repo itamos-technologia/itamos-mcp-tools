@@ -1621,9 +1621,11 @@ function normalizeUrl(u) {
 // ACTIONS
 // ═══════════════════════════════════════════════════════════════════════════
 
-async function actionSkeleton(url, viewport = DEFAULT_VIEWPORT, context = null, layout = null, full = false) {
+async function actionSkeleton(url, viewport = DEFAULT_VIEWPORT, context = null, layout = null, full = false, fresh = false) {
 // Cache first — but only a page rendered at THIS size (a different size reflows the page).
-const cached = cacheGetFor(url, viewport);
+// SKELETON_FRESH_20261124: fresh=true (an explicit url) always renders: the slot cache has no expiry, so a
+// changing page came back stale for the whole session. No url (refilter the current page) still uses the cache.
+const cached = fresh ? null : cacheGetFor(url, viewport);
   if (cached) {
     // Vectors from another format or another embedder are rebuilt: two models' vectors never mix.
     if (context && ((cached.vectors?.format || 1) !== EMBED_FORMAT || cached.vectors?.model !== EMBEDDER_MODEL_SKEL)) {
@@ -1706,12 +1708,25 @@ const cached = cacheGetFor(url, viewport);
     data.rawBytes = rawBytes;
     _doneWithChrome();   // page read: close the tab now, titling and embedding need no Chrome
 
-    // AI-title text-heavy sections for better navigation, then embed every
-    // segment (titles included) so the page can be searched by meaning.
-    await aiTitleElements(data);
-    // Code blocks: language, size and a title (first definition), kept with the page.
-    await annotateCode(data);
-    const vectors = await embedElements(data);
+    // SKELETON_REUSE_20261124: a fresh render of an UNCHANGED page (same DOM elements and text, same size)
+    // reuses the cached titles, code notes and vectors, so rendering again never re-embeds a page that did
+    // not change; only a changed page is titled and embedded again.
+    const domHash = createHash('sha1').update(JSON.stringify([data.elements, data.sections])).digest('hex');
+    const prev = cacheGetFor(url, viewport);
+    let vectors;
+    if (prev && prev.domHash === domHash && prev.vectors
+        && (prev.vectors.format || 1) === EMBED_FORMAT && prev.vectors.model === EMBEDDER_MODEL_SKEL) {
+      data.elements = prev.skeleton;
+      data.sections = prev.sections;
+      vectors = prev.vectors;
+    } else {
+      // AI-title text-heavy sections for better navigation, then embed every
+      // segment (titles included) so the page can be searched by meaning.
+      await aiTitleElements(data);
+      // Code blocks: language, size and a title (first definition), kept with the page.
+      await annotateCode(data);
+      vectors = await embedElements(data);
+    }
 
     // Cache full skeleton + all sections + vectors (after titling, so the
     // titles are kept for later reads of the page)
@@ -1724,6 +1739,7 @@ const cached = cacheGetFor(url, viewport);
       rawBytes,
       viewport: { width: viewport.width, height: viewport.height },
       vectors,
+      domHash,
     });
 
     data.blockParts = vectors?.parts || null;   // parts of big blocks, for word matches on parts
@@ -2344,9 +2360,10 @@ export default {
       const pageUrl = () => (args.url ? normalizeUrl(args.url) : (cur && cur.url) || null);
       const openPage = async (url, vp) => {
         const full = !!args.full_skeleton;
-        const out = cacheGetFor(url, vp)
+        const fresh = !!args.url;   // SKELETON_FRESH_20261124
+        const out = !fresh && cacheGetFor(url, vp)
           ? await actionSkeleton(url, vp, args.context || null, args.layout || null, full)
-          : await withRender(() => actionSkeleton(url, vp, args.context || null, args.layout || null, full));
+          : await withRender(() => actionSkeleton(url, vp, args.context || null, args.layout || null, full, fresh));
         setCurrentPage(url, vp);
         return out;
       };

@@ -17,10 +17,11 @@
 
 // only: '' = every group, or a comma list such as 'E1,E3' (for checking groups one by one)
 module.exports = function plusRules(only = '') {
-  // default: E1-E3, E5-E9 (each checked: identical trees on the 495 stock-clean files, see
-  // bisect.log, bisect2.log, bisect3.log). E4 (pointer-to-member anywhere) is NOT on by default:
+  // default: E1-E3, E5-E10 (each checked: identical trees on the 495 stock-clean files, see
+  // bisect.log, bisect2.log, bisect3.log; E10 2026-11-21: 495/495 identical, 7 files better,
+  // 0 worse). E4 (pointer-to-member anywhere) is NOT on by default:
   // it changed the tree of 13 of 495 files (e.g. broke `delete[] p;`); E6 covers its usual case.
-  const want = new Set((only || 'E1,E2,E3,E5,E6,E7,E8,E9').split(',').map(s => s.trim()).filter(Boolean));
+  const want = new Set((only || 'E1,E2,E3,E5,E6,E7,E8,E9,E10').split(',').map(s => s.trim()).filter(Boolean));
   const groups = {
     E1: {
       optional_parameter_declaration: $ => seq(
@@ -99,6 +100,35 @@ module.exports = function plusRules(only = '') {
   // E9  decltype(typename A::Arguments(), void())   comma expression inside decltype
   groups.E9 = {
     decltype: ($, original) => choice(original, seq('decltype', '(', $.comma_expression, ')')),
+  };
+  // E10 using typename Base<T>::Name;   using-declaration of a dependent type (the `typename`
+  //     is required by C++ for a dependent qualified name; stock only knows
+  //     `using [namespace|enum] name;` and reports a MISSING ';'). Seen in Tensile's
+  //     client/include/DataInitialization.hpp (2 of its 2 parse errors). 2026-11-21
+  //     Single path, no extra conflicts: 'typename' joins the base rule's own optional
+  //     keyword slot. The base rule is taken as it is (the cpp base has no attribute prefix
+  //     and no splice_type_specifier, the cuda/metal base has both), only that slot changes.
+  //     Stops the build if a future base no longer has the slot, instead of guessing.
+  groups.E10 = {
+    using_declaration: ($, original) => {
+      const isKeywordSlot = (r) => r && r.type === 'CHOICE'
+        && r.members.some(x => x.type === 'BLANK')
+        && r.members.some(x => x.type === 'CHOICE'
+          && x.members.some(s => s.type === 'STRING' && s.value === 'namespace'));
+      if (!original || original.type !== 'SEQ') {
+        throw new Error('plus E10: base using_declaration is not a seq');
+      }
+      const i = original.members.findIndex(isKeywordSlot);
+      if (i < 0) {
+        throw new Error("plus E10: base using_declaration has no optional('namespace' | 'enum') slot");
+      }
+      const keywords = original.members[i].members.find(x => x.type === 'CHOICE');
+      return seq(
+        ...original.members.slice(0, i),
+        optional(choice(...keywords.members, 'typename')),
+        ...original.members.slice(i + 1),
+      );
+    },
   };
   const rules = {};
   for (const [g, r] of Object.entries(groups)) if (!want || want.has(g)) Object.assign(rules, r);

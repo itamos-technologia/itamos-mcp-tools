@@ -1,0 +1,7 @@
+{
+  "file": "/tank/projects/mcp-sandbox-public/tools/web-skeleton/web_skeleton.js",
+  "edits": [
+    {"old": "async function actionSkeleton(url, viewport = DEFAULT_VIEWPORT, context = null, layout = null, full = false) {\n// Cache first — but only a page rendered at THIS size (a different size reflows the page).\nconst cached = cacheGetFor(url, viewport);", "new": "async function actionSkeleton(url, viewport = DEFAULT_VIEWPORT, context = null, layout = null, full = false, fresh = false) {\n// Cache first — but only a page rendered at THIS size (a different size reflows the page).\n// SKELETON_FRESH_20261124: fresh=true (an explicit url) always renders: the slot cache has no expiry, so a\n// changing page came back stale for the whole session. No url (refilter the current page) still uses the cache.\nconst cached = fresh ? null : cacheGetFor(url, viewport);"},
+    {"old": "        const full = !!args.full_skeleton;\n        const out = cacheGetFor(url, vp)\n          ? await actionSkeleton(url, vp, args.context || null, args.layout || null, full)\n          : await withRender(() => actionSkeleton(url, vp, args.context || null, args.layout || null, full));", "new": "        const full = !!args.full_skeleton;\n        const fresh = !!args.url;   // SKELETON_FRESH_20261124\n        const out = !fresh && cacheGetFor(url, vp)\n          ? await actionSkeleton(url, vp, args.context || null, args.layout || null, full)\n          : await withRender(() => actionSkeleton(url, vp, args.context || null, args.layout || null, full, fresh));"}
+  ]
+}

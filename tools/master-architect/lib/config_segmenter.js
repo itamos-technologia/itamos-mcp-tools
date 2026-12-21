@@ -39,6 +39,8 @@ export function detectConfigFlavor(filePath, content, language) {
   const base = path.basename(p).toLowerCase();
   const ext = path.extname(base);
   if (/^(dockerfile|containerfile)(\..*)?$/.test(base) || ext === '.dockerfile') return 'dockerfile';
+  if (ext === '.md' || ext === '.markdown') return 'markdown';
+  if (ext === '.xml' || language === 'xml') return 'xml';
   if (ext === '.json' || language === 'json') return 'json';
   if (ext === '.yaml' || ext === '.yml' || language === 'yaml') return 'yaml';
   if (INI_EXTS.has(ext) || language === 'toml' || ['.gitconfig', 'gitconfig', '.editorconfig'].includes(base)) return 'ini';
@@ -555,6 +557,26 @@ function segmentTags(ctx, out_errors) {
   return cover(ctx, build(parse(0, L.length, null).nodes, 0), 0, ctx.content.length);
 }
 
+import { parseXml } from './parsers/xml.js';
+
+function segmentXml(ctx, errors) {
+  const { elements, error } = parseXml(ctx.content);
+  if (error) errors.push(error);
+  const build = element => parent(
+    ctx, 'element', element.name, element.start, element.end, element.children.map(build)
+  );
+  return cover(ctx, elements.map(build), 0, ctx.content.length);
+}
+
+import { parseMarkdown } from './parsers/markdown.js';
+
+function segmentMarkdown(ctx) {
+  const build = block => parent(
+    ctx, block.kind, block.name, block.start, block.end, block.children.map(build)
+  );
+  return cover(ctx, parseMarkdown(ctx.content).map(build), 0, ctx.content.length);
+}
+
 // ── entry point ─────────────────────────────────────────────────────────────
 export function segmentConfig(content, flavor, freshId) {
   let n = 0;
@@ -567,6 +589,8 @@ export function segmentConfig(content, flavor, freshId) {
     case 'tags': segments = segmentTags(ctx, errors); break;
     case 'ini': segments = segmentIni(ctx); break;
     case 'yaml': segments = segmentYaml(ctx); break;
+    case 'markdown': segments = segmentMarkdown(ctx); break;
+    case 'xml': segments = segmentXml(ctx, errors); break;
     case 'json': segments = segmentJson(ctx); break;
     case 'ssh': segments = segmentSsh(ctx); break;
     case 'dockerfile': segments = segmentDockerfile(ctx); break;
@@ -615,6 +639,10 @@ export async function checkConfigSyntax(content, flavor, filePath) {
   const label = FLAVOR_LABEL[flavor] || flavor;
   const okMsg = (how) => ({ ok: true, messages: [`L1 ${label}: OK (${how})`] });
   const fail = (msg) => ({ ok: false, messages: [`L1 ${label}: ${msg}`] });
+  if (flavor === 'xml') {
+    const { error } = parseXml(content);
+    return error ? fail(error) : okMsg('parsed');
+  }
   if (flavor === 'json') {
     try { JSON.parse(content); return okMsg('parsed'); } catch (e) { return fail(e.message); }
   }

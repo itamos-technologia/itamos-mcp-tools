@@ -81,10 +81,18 @@ export function detectExternalRefs(content, language) {
     const unit = m[1].endsWith('.service') ? m[1] : m[1] + '.service';
     push('service', unit, unit, lineOf(content, m.index), null);
   }
-  // binaries (known whitelist)
-  RE_BINARY.lastIndex = 0;
-  while ((m = RE_BINARY.exec(content)) !== null) {
-    push('binary', m[1], m[1], lineOf(content, m.index), null);
+  // binaries (known whitelist), only where they are run as a command (EXTBIN_CONTEXT_20261124): a bare word
+  // match flagged `for node in ...` (Python loop variable) and every python3 shebang as an external program.
+  //   shell: the command position of a line or after | && || ; $( `  (sudo/env/exec/nohup/time prefixes ok)
+  //   other languages: the start of a string literal, optionally with a path ("python3 x.py", ['node', ...])
+  const SHELL_LANGS = new Set(['shell', 'bash', 'sh', 'zsh', 'dockerfile']);
+  const names = KNOWN_BINARIES.map(b => b.replace(/[.+]/g, '\\$&')).join('|');
+  const reCmd = SHELL_LANGS.has(String(language || '').toLowerCase())
+    ? new RegExp('(?:^|\\n|[|;&`]|\\$\\()[ \\t]*(?:(?:sudo|env|exec|nohup|time)[ \\t]+(?:-\\S+[ \\t]+)*)*(?:[\\w./-]*/)?(' + names + ')(?=[ \\t\\n;|&)`\'"]|$)', 'g')
+    : new RegExp('[\'"`](?:[\\w./-]*/)?(' + names + ')(?=[ \\t\'"`])', 'g');
+  while ((m = reCmd.exec(content)) !== null) {
+    if (content.lastIndexOf('#!', m.index) === content.lastIndexOf('\n', m.index) + 1) continue;   // shebang line
+    push('binary', m[1], m[1], lineOf(content, m.index + m[0].indexOf(m[1])), null);
   }
 
   return out;

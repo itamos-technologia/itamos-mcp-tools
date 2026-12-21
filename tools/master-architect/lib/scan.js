@@ -40,7 +40,8 @@ import { parseWithRootNode as rubyParseWithRootNode } from './parsers/ruby.js';
 import { parseWithRootNode as rustParseWithRootNode } from './parsers/rust.js';
 // Languages whose module/import/db extraction runs over the worker's shared parse
 // tree (one parse, many projections). Each value takes (rootNode, content).
-const SHARED_PARSERS = {
+// Exported for lib/scan_worker.js (parallel scan parse, 2026-11-19).
+export const SHARED_PARSERS = {
   javascript: (rootNode, content) => jsParseWithRootNode(rootNode, content),
   python: (rootNode) => pyParseWithRootNode(rootNode),
   go: (rootNode) => goParseWithRootNode(rootNode),
@@ -565,6 +566,7 @@ function walk(rootAbs) {
 // ─── Main scan ───────────────────────────────────────────────────────────
 
 import { detectExternalRefs } from './external_detect.js';
+import { beginScan, endScan, parseInPool } from './scan_pool.js';   // PARALLEL_SCAN_20261119
 import Database from 'better-sqlite3';
 
 // Project names are UNIQUE in the DB. Return `desired` if free (or already
@@ -807,9 +809,16 @@ export async function scanProject(rootPath, projectName, opts = {}) {
     // Modules/methods already written, content already dropped.
     const pendingResolution = new Map();   // fileId → { imports: [...], databases: [...], parserName, fromAbsFile }
 
+    const parseJobs = [];   // PARALLEL_SCAN_20261119: filled by the loop, parsed in the pool after it
+    const _tm = process.env.SCAN_TIMING === '1' ? (k) => console.error(`[scan-timing] ${k} ${Date.now() - startMs} ms`) : () => {};   // SCANTIMING_20261119
+    _tm('loop-start');
     for (const f of files) {
       await releaseParseMemory();   // free the previous file's tree (see releaseParseMemory)
       summary.files_total += 1;
+      // PROGRESS_WIDGET_20261120: mapping progress for the clone progress view
+      if (opts.onProgress && (summary.files_total % 50 === 0 || summary.files_total === files.length)) {
+        try { opts.onProgress('map', summary.files_total, files.length); } catch {}
+      }
       const cls = classifyForDb(f.detection);
       if (!cls) { summary.files_skipped += 1; continue; }
 
@@ -883,81 +892,11 @@ export async function scanProject(rootPath, projectName, opts = {}) {
       clearLmdbRefs.run(fileId);
       clearFileExtRefs.run(fileId);
 
-      // Parse if supported
+      // Parse if supported. PARALLEL_SCAN_20261119: the parse runs in the shared
+      // worker pool after this loop (lib/scan_pool.js); here only queue the job.
       if (cls.category === 'supported' && content !== null) {
-        try {
-          const parser = await getParser(f.detection.language, f.detection.parserFile);
-          if (!parser) {
-            updateFileStatus.run('parse_error', 'not_verifiable', fileId);
-            summary.files_errored += 1;
-            content = null;   // drop reference for GC
-            continue;
-          }
-          // SHARED-PARSE (boss/worker unification): for JS, parse ONCE via the
-          // worker and run the architect's walkers over that same rootNode. Proven
-          // byte-identical to parseFile. Other languages keep their own parseFile.
-          let analysis;
-          const sharedFn = SHARED_PARSERS[f.detection.language];
-          if (sharedFn) {
-            const { rootNode } = await parseTreeAsync(content, f.detection.language, f.absPath);   // dialect grammar by extension; async: masking tries freed between re-parses
-            analysis = sharedFn(rootNode, content);
-          } else {
-            analysis = parser.parseFile(content);
-          }
-          // External refs (servers/models/services/binaries/ports) — detect from
-          // raw content BEFORE dropping it. Stashed for the second pass.
-          try {
-            // Same rules as reindexFile / L3 (collectExternalRefs).
-            const _merged = collectExternalRefs(content, f.detection.language, analysis);
-            if (_merged.length) externalRefsByFile.set(fileId, _merged);
-          } catch (_e) { /* detection must never break a scan */ }
-          // Drop content immediately — we don't need it anymore.
-          content = null;
-
-          if (analysis.parse_error) {
-            updateFileStatus.run('parse_error', 'not_verifiable', fileId);
-            summary.files_errored += 1;
-            continue;
-          }
-
-          // Write modules + methods to DB right now, then drop the analysis tree.
-          analysis.modules.forEach((mod, modIdx) => {
-            const modAddr = `${fileAddr}.${modIdx + 1}`;
-            const mr = insertModule.run(fileId, modAddr, mod.name, mod.kind,
-                                        mod.line_start, mod.line_end);
-            const modId = mr.lastInsertRowid;
-            (mod.methods || []).forEach((m, mIdx) => {
-              insertMethod.run(modId, `${modAddr}.${mIdx + 1}`,
-                               m.name, m.kind, m.line_start, m.line_end);
-            });
-          });
-
-          // Keep ONLY the small lists for second pass (imports + db decls).
-          // Modules/methods are already written. Drop everything else.
-          if (analysis.imports.length > 0 ||
-              analysis.databases.length > 0 ||
-              (analysis.sql_queries && analysis.sql_queries.length > 0) ||
-              (analysis.lmdb_subdbs && analysis.lmdb_subdbs.length > 0) ||
-              (analysis.dynamic_loads && analysis.dynamic_loads.length > 0) ||
-              externalRefsByFile.has(fileId)) {
-            pendingResolution.set(fileId, {
-              imports: analysis.imports,
-              databases: analysis.databases,
-              sql_queries: analysis.sql_queries || [],
-              lmdb_subdbs: analysis.lmdb_subdbs || [],
-              dynamic_loads: analysis.dynamic_loads || [],
-              parserResolveImport: parser.resolveImport,
-              parserIsLocalModule: parser.isLocalModule,
-              fromAbsFile: f.absPath,
-            });
-          }
-          summary.files_parsed += 1;
-
-        } catch (err) {
-          updateFileStatus.run('parse_error', 'not_verifiable', fileId);
-          summary.files_errored += 1;
-          content = null;
-        }
+        content = null;   // the worker reads the file itself
+        parseJobs.push({ fileId, fileAddr, absPath: f.absPath, language: f.detection.language, parserFile: f.detection.parserFile, byteSize });
       } else if (cls.category === 'coming_soon') {
         summary.files_pending_lang += 1;
         content = null;
@@ -965,6 +904,66 @@ export async function scanProject(rootPath, projectName, opts = {}) {
         summary.files_opaque += 1;
         content = null;
       }
+    }
+
+    // ── Parallel parse (PARALLEL_SCAN_20261119) ──
+    // Same writes and status rules as the former inline parse; only the parse
+    // itself runs in worker threads. Results are written as they arrive.
+    {
+      const scanKey = `${userId}:${projectId}:${startMs}`;
+      const writeModules = db.transaction((fileId, fileAddr, modules) => {
+        modules.forEach((mod, modIdx) => {
+          const modAddr = `${fileAddr}.${modIdx + 1}`;
+          const mr = insertModule.run(fileId, modAddr, mod.name, mod.kind, mod.line_start, mod.line_end);
+          const modId = mr.lastInsertRowid;
+          (mod.methods || []).forEach((m, mIdx) => {
+            insertMethod.run(modId, `${modAddr}.${mIdx + 1}`, m.name, m.kind, m.line_start, m.line_end);
+          });
+        });
+      });
+      _tm(`loop-done jobs=${parseJobs.length}`);
+      parseJobs.sort((a, b) => b.byteSize - a.byteSize);   // LARGESTFIRST_20261119: big files start first
+      let _pd = 0;   // PROGRESS_WIDGET_20261120: parse progress
+      if (opts.onProgress) { try { opts.onProgress('parse', 0, parseJobs.length); } catch {} }
+      beginScan(scanKey);
+      try {
+        await Promise.all(parseJobs.map(async (j) => {
+          const res = await parseInPool(scanKey, j);
+          _pd++;
+          if (opts.onProgress && (_pd % 20 === 0 || _pd === parseJobs.length)) { try { opts.onProgress('parse', _pd, parseJobs.length); } catch {} }
+          const fileId = j.fileId;
+          if (res.error || res.noParser) {
+            updateFileStatus.run('parse_error', 'not_verifiable', fileId);
+            summary.files_errored += 1;
+            return;
+          }
+          if (res.externalRefs && res.externalRefs.length) externalRefsByFile.set(fileId, res.externalRefs);
+          const analysis = res.analysis;
+          if (analysis.parse_error) {
+            updateFileStatus.run('parse_error', 'not_verifiable', fileId);
+            summary.files_errored += 1;
+            return;
+          }
+          writeModules(fileId, j.fileAddr, analysis.modules);
+          if (analysis.imports.length > 0 || analysis.databases.length > 0 ||
+              analysis.sql_queries.length > 0 || analysis.lmdb_subdbs.length > 0 ||
+              analysis.dynamic_loads.length > 0 || externalRefsByFile.has(fileId)) {
+            const parser = await getParser(j.language, j.parserFile);
+            pendingResolution.set(fileId, {
+              imports: analysis.imports, databases: analysis.databases,
+              sql_queries: analysis.sql_queries, lmdb_subdbs: analysis.lmdb_subdbs,
+              dynamic_loads: analysis.dynamic_loads,
+              parserResolveImport: parser && parser.resolveImport,
+              parserIsLocalModule: parser && parser.isLocalModule,
+              fromAbsFile: j.absPath,
+            });
+          }
+          summary.files_parsed += 1;
+        }));
+      } finally {
+        endScan(scanKey);
+      }
+      _tm('parse-done');
     }
 
     // ── Second pass: resolve imports + record db connections ──
@@ -1054,6 +1053,7 @@ export async function scanProject(rootPath, projectName, opts = {}) {
 
     }
 
+    _tm('imports-done');
     // ── Re-link unchanged files ──
     // Files skipped as unchanged keep their import rows, but a file added or
     // renamed in THIS scan can now satisfy an import that was unresolved
@@ -1092,6 +1092,7 @@ export async function scanProject(rootPath, projectName, opts = {}) {
         AND id NOT IN (SELECT DISTINCT database_id FROM db_connections)
     `).run(projectId);
 
+    _tm('relink+gc-done');
     // ── Finalise scan record ──
     const durationMs = Date.now() - startMs;
     db.prepare(`
@@ -1373,16 +1374,24 @@ async function indexLargeFile(db, absPath, byteSize) {
 // On server start: resume whatever was queued, restarting any file that was
 // mid-way when the server stopped. Never inside a validation child process
 // (validate_child.js loads this module only to run the checks of one file).
+// Sandbox: every slot has its own DB, wiped when the server restarts, so there is
+// nothing to resume at start, and outside a request there is no slot DB to open
+// (getDb refuses on purpose). A slot's queue is drained from within that slot's
+// request when a file is queued (enqueueLargeFile). So the resume runs only with a
+// slot context (the module was first loaded inside a request) or outside the sandbox.
 if (!process.env.VALIDATE_CHILD) {
-  setTimeout(() => {
-    try {
-      const db = getDb();
-      ensureLargeQueue(db);
-      db.prepare("UPDATE large_index_queue SET status = 'queued', step = 0 WHERE status = 'indexing'").run();
-      drainLargeQueue().catch((e) => console.error(`[large-index] ${e.message}`));
-    } catch (e) {
-      console.error(`[large-index] resume failed: ${e.message}`);
-    }
-  }, 5000).unref();
+  const sandboxNoSlot = !!globalThis.__sandboxCtx && !globalThis.__sandboxCtx.getStore?.()?.architectDb;
+  if (!sandboxNoSlot) {
+    setTimeout(() => {
+      try {
+        const db = getDb();
+        ensureLargeQueue(db);
+        db.prepare("UPDATE large_index_queue SET status = 'queued', step = 0 WHERE status = 'indexing'").run();
+        drainLargeQueue().catch((e) => console.error(`[large-index] ${e.message}`));
+      } catch (e) {
+        console.error(`[large-index] resume failed: ${e.message}`);
+      }
+    }, 5000).unref();
+  }
 }
 

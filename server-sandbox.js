@@ -33,6 +33,7 @@ import { promisify } from 'util';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mountOAuth } from './oauth.js';
+import { gateToolCall } from './private_git_gate.js';   // PRIVATE_GIT_20261122
 
 // Per-request sandbox context. Every per-user resource in the tools (architect
 // DB, edit history, edit/read buffers, scan lock, caches) is selected from this
@@ -323,9 +324,36 @@ const loadedTools = new Map();   // tool name → tool module (filled by loadToo
 // to map the cloned folder with master_architect. Returns the parsed scan result.
 // The architect engine is internal (no master_architect tool on the sandbox):
 // the clone hands its folder straight to the scanner read_file uses.
-async function scanRepo(dir, ctx, runCtx) {
+async function scanRepo(dir, ctx, runCtx, onProgress) {
   const { scanProject } = await import('./tools/master-architect/lib/scan.js');
-  return globalThis.__sandboxCtx.run(runCtx, () => scanProject(dir));
+  return globalThis.__sandboxCtx.run(runCtx, () => scanProject(dir, undefined, { onProgress }));
+}
+
+// PROGRESS_WIDGET_20261120: the clone progress view (MCP Apps, text/html;profile=mcp-app).
+// GIT_CARDV2_20261124: versioned (hosts cache views per URI); the v1 URI stays registered for open chats
+const CLONE_PROGRESS_URI = 'ui://itamos-sandbox/clone-progress-v5.html';   // v5: GIT_JOBID_20261124
+const CLONE_PROGRESS_URI_V4 = 'ui://itamos-sandbox/clone-progress-v4.html';
+const CLONE_PROGRESS_URI_V3 = 'ui://itamos-sandbox/clone-progress-v3.html';
+const CLONE_PROGRESS_URI_V2 = 'ui://itamos-sandbox/clone-progress-v2.html';
+const CLONE_PROGRESS_URI_V1 = 'ui://itamos-sandbox/clone-progress.html';
+let _cloneProgressHtml = null;
+function registerUiResources(server) {
+  try {
+    if (_cloneProgressHtml === null) _cloneProgressHtml = fs.readFileSync(path.join(__dirname, 'ui', 'clone-progress.html'), 'utf8');
+    // GIT_VIEW_20261121: one view for every git call (clone bars, status, commit); no border so it
+    // blends into the chat, colours come from the host theme inside the view.
+    for (const [name, uri] of [['clone-progress-v5', CLONE_PROGRESS_URI], ['clone-progress-v4', CLONE_PROGRESS_URI_V4],
+                               ['clone-progress-v3', CLONE_PROGRESS_URI_V3],
+                               ['clone-progress-v2', CLONE_PROGRESS_URI_V2],
+                               ['clone-progress', CLONE_PROGRESS_URI_V1]]) {
+      server.registerResource(name, uri,
+        { title: 'Git', description: 'Clone and mapping progress, status and commit results of the git tool', mimeType: 'text/html;profile=mcp-app' },
+        async (u) => ({ contents: [{ uri: u.href, mimeType: 'text/html;profile=mcp-app', text: _cloneProgressHtml,
+                                      _meta: { ui: { prefersBorder: false } } }] }));
+    }
+  } catch (e) {
+    console.warn(`[UI] clone progress view not registered: ${e.message}`);
+  }
 }
 // ═══════════════════════════════════════════════════════════════════════════
 // TOOL LOADER
@@ -348,6 +376,9 @@ async function loadTools(server, who) {
         if (!slot.dir) {
           return { isError: true, content: [{ type: 'text', text: queueMessage(slot.position) }] };
         }
+        // PRIVATE_GIT_20261122: clones of loopback / private addresses only for allowlisted sandbox keys (private_git_gate.js)
+        const gated = await gateToolCall(tool.name, args, who, DATA_DIR || path.join(__dirname, 'data'));
+        if (gated) return gated;
         const sandboxDir = slot.dir;
         // Resolve relative paths to absolute sandbox paths for original tools
         const resolvedArgs = { ...args };
@@ -367,7 +398,7 @@ async function loadTools(server, who) {
           execFileAsync,
           touch: () => touchSession(who),
         };
-        ctx.scanRepo = (dir) => scanRepo(dir, ctx, runCtx);
+        ctx.scanRepo = (dir, onProgress) => scanRepo(dir, ctx, runCtx, onProgress);
         const result = await globalThis.__sandboxCtx.run(runCtx, () => tool.handler(resolvedArgs, ctx));
         // One-time note (sandbox ready after the queue, or a new sandbox
         // after expiry) goes in front of the first result it can join.
@@ -382,8 +413,12 @@ async function loadTools(server, who) {
       // as given: read_file's is passthrough, so retired parameters still reach
       // it and get a clear error instead of being dropped, while the tool list
       // shows only the parameters it declares. Plain shapes register as before.
+      // PROGRESS_WIDGET_20261120: a tool's _meta (e.g. ui.resourceUri for MCP Apps) is passed through.
+      const meta = tool._meta ? { _meta: tool._meta } : {};
       if (tool.inputSchema) {
-        server.registerTool(tool.name, { description: tool.description || '', inputSchema: tool.inputSchema }, callback);
+        server.registerTool(tool.name, { description: tool.description || '', inputSchema: tool.inputSchema, ...meta }, callback);
+      } else if (tool._meta) {
+        server.registerTool(tool.name, { description: tool.description || '', inputSchema: tool.schema || {}, ...meta }, callback);
       } else {
         server.tool(tool.name, tool.description || '', tool.schema || {}, callback);
       }
@@ -406,6 +441,18 @@ app.use((req, res, next) => {
   res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Protocol-Version, Mcp-Session-Id');
   res.header('Access-Control-Expose-Headers', 'WWW-Authenticate');
   if (req.method === 'OPTIONS') return res.sendStatus(200);
+  next();
+});
+
+// URL aliases (28 Nov 2026). MCP clients send requests to exactly the URL the
+// user typed, and many paste just the domain: POST / is served as /mcp.
+// ChatGPT also looks up openid-configuration; it gets the OAuth server metadata.
+app.use((req, res, next) => {
+  if (req.method === 'POST' && req.path === '/') {
+    req.url = '/mcp';
+  } else if (req.method === 'GET' && /^\/\.well-known\/openid-configuration(\/mcp)?\/?$/.test(req.path)) {
+    req.url = '/.well-known/oauth-authorization-server';
+  }
   next();
 });
 
@@ -524,7 +571,18 @@ app.post('/mcp', async (req, res) => {
       version: '1.1.0',
       capabilities: { tools: { listChanged: false } },
     });
+    // WIDGET_DBG_20261120: which MCP methods arrive (to see if the host reads the ui:// view)
+    try {
+      const msgs = Array.isArray(req.body) ? req.body : [req.body];
+      for (const m of msgs) if (m && m.method) {
+        const extra = m.method === 'resources/read' ? ` ${m.params && m.params.uri}`
+          : m.method === 'tools/call' ? ` ${m.params && m.params.name}:${m.params && m.params.arguments && m.params.arguments.action}`
+          : m.method === 'initialize' ? ` caps=${JSON.stringify((m.params && m.params.capabilities) || {}).slice(0, 300)}` : '';
+        console.log(`[MCP] ${m.method}${extra}`);
+      }
+    } catch {}
     await loadTools(server, who);
+    registerUiResources(server);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -568,11 +626,26 @@ app.get('/health', (req, res) => {
   });
 });
 
-// ── ZFS requirement ─────────────────────────────────────────────────────────
-// Every slot must be its own ZFS dataset with a hard size limit (quota) and
-// compression. A plain folder has neither, so one user could fill the disk for
-// everyone. Checked once at startup, before any slot is touched; the server
-// refuses to start otherwise. Create the slots with scripts/create-slots.sh.
+// ── Slot size-limit requirement ─────────────────────────────────────────────
+// Every slot must have a hard size limit, so one user cannot fill the disk for everyone. A plain folder has
+// none. Two backends are accepted, detected from the filesystem of SANDBOX_ROOT, and checked once at startup
+// before any slot is touched; the server refuses to start otherwise.
+//   ZFS: every slot is its own dataset with a quota and compression   (scripts/create-slots.sh)
+//   XFS: every slot is its own project with a hard limit (prjquota)   (scripts/create-slots-xfs.sh)
+// (9 Dec 2026: /fast moved from ZFS to an LVM stripe with XFS; the ZFS path is kept as it was.)
+const FS_MAGIC = { xfs: 0x58465342, zfs: 0x2fc12fc1 };
+
+function slotBackend() {
+  try {
+    const t = fs.statfsSync(SANDBOX_ROOT).type;
+    if (t === FS_MAGIC.xfs) return 'xfs';
+    if (t === FS_MAGIC.zfs) return 'zfs';
+    return `unsupported filesystem (statfs type 0x${t.toString(16)})`;
+  } catch (e) {
+    return `missing (${e.code || e.message})`;
+  }
+}
+
 function verifyZfsSlots() {
   let rows;
   try {
@@ -596,16 +669,42 @@ function verifyZfsSlots() {
   }
   return problems;
 }
+
+// XFS reports a directory's project quota as the size of the filesystem when statfs() is called on a
+// directory that carries the project-inherit flag and an enforced limit (what create-slots-xfs.sh sets up).
+// So a slot whose reported size is smaller than the whole filesystem has its limit. No root needed.
+function verifyXfsSlots() {
+  const root = fs.statfsSync(SANDBOX_ROOT);
+  const rootBytes = root.blocks * root.bsize;
+  const problems = [];
+  for (let i = 1; i <= TOTAL_SLOTS && problems.length < 5; i++) {
+    const p = slotPath(i);
+    let s;
+    try {
+      s = fs.statfsSync(p);
+    } catch (e) {
+      problems.push(`${p} is missing (${e.code || e.message})`);
+      continue;
+    }
+    if (s.type !== FS_MAGIC.xfs) problems.push(`${p} is not on XFS`);
+    else if (s.blocks * s.bsize >= rootBytes) problems.push(`${p} has no project quota (it reports the whole filesystem)`);
+  }
+  return problems;
+}
 {
-  const problems = verifyZfsSlots();
+  const backend = slotBackend();
+  const problems = backend === 'zfs' ? verifyZfsSlots()
+    : backend === 'xfs' ? verifyXfsSlots()
+    : [`${SANDBOX_ROOT} is ${backend}: slots must be ZFS datasets or XFS project-quota directories`];
   if (problems.length) {
-    console.error('[Pool] ZFS check failed: every slot must be a ZFS dataset with a quota and compression.\n  - '
-      + problems.join('\n  - ') + '\nCreate the slots with scripts/create-slots.sh, then start again.');
+    console.error(`[Pool] slot check failed (${backend}): every slot needs a hard size limit.\n  - `
+      + problems.join('\n  - ')
+      + '\nCreate the slots with scripts/create-slots.sh (ZFS) or scripts/create-slots-xfs.sh (XFS), then start again.');
     // 78 = configuration error (sysexits EX_CONFIG): the systemd unit does not
     // restart on it, since retrying cannot fix missing slots.
     process.exit(78);
   }
-  console.log(`[Pool] ZFS check passed: ${TOTAL_SLOTS} slots are datasets with a quota and compression`);
+  console.log(`[Pool] slot check passed (${backend}): ${TOTAL_SLOTS} slots, each with a hard size limit`);
 }
 
 // Sessions live only in memory, so after a restart no slot belongs to anyone.

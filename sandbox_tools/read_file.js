@@ -296,8 +296,8 @@ import { createHash } from 'node:crypto';
 import { getDb } from '../tools/master-architect/lib/db.js';
 import { storeFileContent } from '../tools/master-architect/lib/editor/architect-link.js';
 import { reindexFile } from '../tools/master-architect/lib/scan.js';
-import { segmentFile } from '../tools/master-architect/lib/segmenter.js';
-import { textLangOf, textIndexOn, textIndexFresh, indexTextSegments, textMeaningSearch } from '../tools/master-architect/lib/text_index.js';
+
+import { textLangOf, textIndexOn, textIndexFresh, textMeaningSearch } from '../tools/master-architect/lib/text_index.js';
 
 // Parameters the model sees. commit, diff, discard and verify acted on a
 // pending edit; with every edit validated and saved in the same call there is
@@ -553,30 +553,24 @@ async function projectSearch(project, term, ctx) {
     results.push({ file: `${f.address} ${path.basename(f.rel_path)}`, hits: keep,
                    ...(all.length > keep.length ? { more_in_this_file: all.length - keep.length } : {}) });
   }
-  // Meaning hits in text files (plain text, markdown): a file not indexed for its current content is indexed
-  // now (titles + vectors, lib/text_index.js), then the search words are matched by meaning. A hit that the
-  // word search already listed is marked "+ meaning"; the others are added after the word hits of their file.
+  // Meaning hits in text files (plain text, markdown) that were already opened: the search words are matched
+  // by meaning against their stored vectors (lib/text_index.js). A hit that the word search already listed is
+  // marked "+ meaning"; the others are added after the word hits of their file.
   let meaningCount = 0;
   if (textIndexOn()) {
-    const textFiles = files.filter((f) => textLangOf(f.language));
-    const shorten = (t) => {
-      if (t.length <= 100) return t;
-      const cut = t.lastIndexOf(' ', 98);
-      return (cut > 0 ? t.slice(0, cut) : t.slice(0, 98)) + ' …';
-    };
-    for (const f of textFiles) {
+    // Only text files that were already opened (indexed for their current content) take part: a project
+    // search never segments or embeds a file. A text file is indexed the first time it is read.
+    const textFiles = files.filter((f) => {
+      if (!textLangOf(f.language)) return false;
       let content;
-      try { content = fs.readFileSync(f.abs_path, 'utf8'); } catch { continue; }
-      if (textIndexFresh(f.abs_path, content)) continue;
-      try {
-        const lang = textLangOf(f.language);
-        await segmentFile(f.abs_path, content, lang,
-          (segs, text) => indexTextSegments(segs, text, { filePath: f.abs_path, lang, shorten }));
-      } catch (e) { console.error('[read_file] text index:', e.message); }
-    }
+      try { content = fs.readFileSync(f.abs_path, 'utf8'); } catch { return false; }
+      return textIndexFresh(f.abs_path, content);
+    });
     let meaning = [];
-    try { meaning = await textMeaningSearch(textFiles.map((f) => f.abs_path), term); }
-    catch (e) { console.error('[read_file] meaning search skipped:', e.message); }
+    if (textFiles.length) {
+      try { meaning = await textMeaningSearch(textFiles.map((f) => f.abs_path), term); }
+      catch (e) { console.error('[read_file] meaning search skipped:', e.message); }
+    }
     meaningCount = meaning.length;
     const byPath = new Map(files.map((f) => [f.abs_path, f]));
     const byKey = new Map(results.map((r) => [r.file, r]));

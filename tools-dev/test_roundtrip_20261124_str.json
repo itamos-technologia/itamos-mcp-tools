@@ -1,0 +1,6 @@
+{
+  "file": "/tank/projects/mcp-sandbox-public/tools-dev/test_roundtrip_20261124.mjs",
+  "edits": [
+    {"old": "  const buf = Buffer.from(src, 'utf8');\n  const sl = (a, b) => buf.slice(a, b).toString('utf8');", "new": "  // MODE=bytes: offsets as UTF-8 bytes; default: as JS string indexes (what the editor's buffer does)\n  const buf = Buffer.from(src, 'utf8');\n  const sl = process.env.MODE === 'bytes' ? (a, b) => buf.slice(a, b).toString('utf8') : (a, b) => src.slice(a, b);"}
+  ]
+}

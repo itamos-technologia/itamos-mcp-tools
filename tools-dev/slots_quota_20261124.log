@@ -1,0 +1,26 @@
+pool: fast	159G	779G
+before:
+fast/sandboxes	none
+fast/sandboxes/slot_001	2G
+fast/sandboxes/slot_002	2G
+fast/sandboxes/slot_003	2G
+fast/sandboxes/slot_004	2G
+fast/sandboxes/slot_005	2G
+fast/sandboxes/slot_006	2G
+fast/sandboxes/slot_007	2G
+fast/sandboxes/slot_008	2G
+fast/sandboxes/slot_009	2G
+fast/sandboxes/slot_010	2G
+after:
+fast/sandboxes	none	779G
+fast/sandboxes/slot_001	100G	100G
+fast/sandboxes/slot_002	100G	100G
+fast/sandboxes/slot_003	100G	100G
+fast/sandboxes/slot_004	100G	100G
+fast/sandboxes/slot_005	100G	100G
+fast/sandboxes/slot_006	100G	100G
+fast/sandboxes/slot_007	100G	100G
+fast/sandboxes/slot_008	100G	100G
+fast/sandboxes/slot_009	100G	100G
+fast/sandboxes/slot_010	100G	100G
+fast/sandboxes/slot_011	2G	2.00G

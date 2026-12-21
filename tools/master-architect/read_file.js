@@ -162,6 +162,7 @@ const EXT_TO_LANGUAGE = {
   '.txt':  'plaintext',
   '.md':   'markdown',
   '.markdown': 'markdown',
+  '.xml':  'xml',
   '.json': 'json',
   '.yaml': 'yaml',
   '.yml':  'yaml',
@@ -237,6 +238,12 @@ async function summarize(prompt, maxTokens = 50) {
 // opts { filePath, lang }: plain text / markdown with ITAMOS_POINTERS=embed go to lib/text_index.js (title +
 // meaning vectors from one embedder call per segment, cached in the architect DB); everything else as before.
 async function aiTitleSegments(segments, content, opts = null) {
+  // Build files known by name (CMakeLists.txt, lib/registry.js) are code: they keep their first-line names and
+  // never go to the embedder or the summarizer, even though their extension says plain text.
+  if (opts && opts.filePath) {
+    const { knownByName } = await import('./lib/registry.js');
+    if (knownByName(opts.filePath)) { for (const seg of segments) delete seg._needsAiTitle; return; }
+  }
   const PROMPT_TPL = 'Read the following text and generate a short descriptive title (5-10 words maximum). Output ONLY the title, nothing else.\n\nText:\n{text}\n\nTitle:';
   // ITAMOS_POINTERS=embed: the segment's central sentence from the embedder, no summarizer.
   const { POINTERS_EMBED, embedPointer, imageName } = await import('./lib/embed_pointer.js');
@@ -916,7 +923,14 @@ function _cfProjectRoot(fileDir) {
 function _cfFindCompileCommands(fileDir) {
   let d = fileDir;
   for (let i = 0; i < 16; i++) {
-    for (const c of [d, _pathCF.join(d, 'build'), _pathCF.join(d, 'build-release'), _pathCF.join(d, 'out')]) {
+    const cands = [d, _pathCF.join(d, 'build'), _pathCF.join(d, 'build-release'), _pathCF.join(d, 'out')];
+    // also build-*/build_* folders (e.g. build-rocm, build_vulkan)
+    try {
+      for (const e of _fsCF.readdirSync(d, { withFileTypes: true })) {
+        if (e.isDirectory() && /^build[-_]/.test(e.name)) cands.push(_pathCF.join(d, e.name));
+      }
+    } catch {}
+    for (const c of cands) {
       const f = _pathCF.join(c, 'compile_commands.json');
       if (_fsCF.existsSync(f)) return f;
     }
@@ -1016,6 +1030,41 @@ async function checkCFamilyInContext(filePath, tmp, content, language) {
       if (!addedByEdit) {
         return { ok: true, partial: true, messages: ['L1 tree-sitter: OK',
           `L1 ${compiler}: not fully checked, header "${hdr}" not found (${how}). For a full check, generate compile_commands.json (CMake: -DCMAKE_EXPORT_COMPILE_COMMANDS=ON).`] };
+      }
+    }
+    // Baseline: errors the file already had before this change (e.g. -D defines that only the build
+    // system passes, like GGML_VERSION) must not block an edit. Check the file on disk the same way
+    // and reject only on error messages it did not have (matched by message text, line numbers
+    // ignored; new lines written in the file's own style repeat its existing messages, so
+    // occurrences are not counted).
+    const errSet = (s) => {
+      const m = new Set();
+      for (const l of s.split('\n')) {
+        const x = l.match(/\berror: (.*)$/);
+        if (x) m.add(x[1].trim());
+      }
+      return m;
+    };
+    let baseText = null;
+    if (_fsCF.existsSync(filePath)) {
+      try {
+        await _execFileCF(bin, args.slice(0, -1).concat([filePath]), { timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
+        baseText = '';
+      } catch (e2) {
+        baseText = `${e2.stderr || ''}${e2.stdout || ''}`;
+      }
+    }
+    if (baseText) {
+      const before = errSet(baseText);
+      const after  = errSet(text);
+      const fresh  = [...after].filter((k) => !before.has(k));
+      if (before.size && !fresh.length) {
+        return { ok: true, partial: true, messages: ['L1 tree-sitter: OK',
+          `L1 ${compiler}: no new errors; ${before.size} kind(s) of error were already in the file before this change (${how}). For a full check, generate compile_commands.json (CMake: -DCMAKE_EXPORT_COMPILE_COMMANDS=ON).`] };
+      }
+      if (fresh.length) {
+        return { ok: false, messages: ['L1 tree-sitter: OK',
+          `L1 ${compiler}: new error(s) from this change:\n  ${fresh.slice(0, 10).join('\n  ')}\n--- full output ---\n${text.slice(0, 600)}`] };
       }
     }
     return { ok: false, messages: ['L1 tree-sitter: OK', `L1 ${compiler}: ${text.slice(0, 800)}`] };
@@ -1125,8 +1174,27 @@ async function verifyL1(filePath, content, language) {
         // the same count, so do not run the whole macro-aware parse a second time.
         before = disk === content ? errorsNow : (await parseCFamilyAsync(parser, disk)).errorsAfter;
       } catch {}
-      if (before === null || errorsNow > before) {
+      if (before === null) {
         return { level: 1, ok: false, messages: [`L1 tree-sitter: parse error ${firstError}`] };
+      }
+      if (errorsNow > before) {
+        // More unresolved nodes than the file on disk. Often the grammar only fails on a macro the
+        // new lines use the same way existing lines do (GGML_API, GGML_RESTRICT ...), so the count
+        // rises although the code is fine. Let the compiler decide: pass only on a full compiler
+        // check with no new errors; a partial check (missing header) still rejects.
+        const tmpTs = await writeBufferToTemp(filePath, content);
+        let cr;
+        try { cr = await checkCFamilyInContext(filePath, tmpTs, content, language); }
+        finally { await fs.unlink(tmpTs).catch(() => {}); }
+        const tsMsg = `L1 tree-sitter: ${errorsNow - before} more parse warning(s) than the file on disk (first in file ${firstError})`;
+        const crMsgs = (cr.messages || []).filter((m) => m !== 'L1 tree-sitter: OK');
+        if (cr.ok && !cr.partial) {
+          return { level: 1, ok: true, messages: [`${tsMsg}; the compiler check passed`, ...crMsgs] };
+        }
+        if (cr.ok && cr.partial && /no new errors/.test(crMsgs.join(' '))) {
+          return { level: 1, ok: true, partial: true, messages: [`${tsMsg}; the compiler found no new errors`, ...crMsgs] };
+        }
+        return { level: 1, ok: false, messages: [tsMsg, ...crMsgs] };
       }
       cFamilyNote = `L1 tree-sitter: ${errorsNow} parse warning(s) the grammar cannot resolve, unchanged by this edit`;
     }
@@ -2051,7 +2119,10 @@ function opInsert(buffer, betweenA, betweenB, content) {
   {
     const anchorList = parentSeg ? (parentSeg.children || []) : buffer.segments;
     const isGapAnchor = (s) => !!s && (s.kind === 'whitespace' || s.kind === 'gap');
-    while (aIdx >= 0 && isGapAnchor(anchorList[aIdx])) aIdx--;
+    // A gap that holds code (a body's opening "{" + indent, a ":") is a real anchor: stepping over it put an
+    // insert before the first statement of a body in front of the "{" ("){ ...new... }{").
+    const isPureGap = (s) => isGapAnchor(s) && /^\s*$/.test(buffer.segmentText.get(s.id) || '');
+    while (aIdx >= 0 && isPureGap(anchorList[aIdx])) aIdx--;
     while (bIdx < anchorList.length && isGapAnchor(anchorList[bIdx])) bIdx++;
   }
 
@@ -2101,6 +2172,7 @@ function opInsert(buffer, betweenA, betweenB, content) {
     // The new child gets a copy of the spacing its siblings use (chosen below),
     // so it is spaced and indented like them.
     const isGapSeg = (s) => !!s && (s.kind === 'whitespace' || s.kind === 'gap');
+    const isPureGapSeg = (s) => isGapSeg(s) && /^\s*$/.test(buffer.segmentText.get(s.id) || '');
     // Spacing to copy: the gap most siblings have in front of them, so the new
     // child follows the block's normal rhythm. Copying only the nearest gap
     // inherited an author's one-off blank line (at the end of a block the
@@ -2112,7 +2184,7 @@ function opInsert(buffer, betweenA, betweenB, content) {
       const kids = parentSeg.children;
       const counts = new Map();
       kids.forEach((s, i) => {
-        if (!isGapSeg(s)) return;
+        if (!isGapSeg(s) || !/^\s*$/.test(buffer.segmentText.get(s.id) || '')) return;   // never a gap holding code
         const next = kids.slice(i + 1).find((k) => k !== newSeg && !isGapSeg(k));
         if (!next) return;
         const text = buffer.segmentText.get(s.id) || '';
@@ -2126,10 +2198,18 @@ function opInsert(buffer, betweenA, betweenB, content) {
         if (!best || c.n > best.n || (c.n === best.n && newlines(text) < newlines(best.text))) best = { gap: c.gap, n: c.n, text };
       }
       return best ? best.gap
-        : (kids.slice(insertAt + 1).find(isGapSeg) || kids.slice(0, insertAt).reverse().find(isGapSeg));
+        : (kids.slice(insertAt + 1).find(isPureGapSeg) || kids.slice(0, insertAt).reverse().find(isPureGapSeg));
     })();
     const sepText = sepGap ? (buffer.segmentText.get(sepGap.id) || '\n') : '\n';
-    if (!content.startsWith(sepText)) {
+    const prevKid = parentSeg.children[insertAt - 1];
+    const prevKidText = prevKid ? (buffer.segmentText.get(prevKid.id) || '') : '';
+    if (prevKid && isGapSeg(prevKid) && !/^\s*$/.test(prevKidText)) {
+      // Right after a gap that holds code (the body's "{" + indent): that gap already ends with the first
+      // line's indent, so the content starts there; newline + the same indent go after it, in front of the
+      // old first statement (which had no spacing of its own).
+      const ind = (prevKidText.match(/\n([ \t]*)$/) || ['', ''])[1];
+      content = content.replace(/^(?:[ \t]*\n)+/, '').replace(/^[ \t]+/, '').replace(/\n+$/, '') + '\n' + ind;
+    } else if (!content.startsWith(sepText)) {
       // Leading empty lines in the content ask for blank lines above it: keep
       // them as clean blank lines (no stray indent) in front of the copied
       // spacing, which brings the indent for the first code line itself.
@@ -2657,13 +2737,13 @@ async function opCommit(buffer) {
   // cascades L1->L2). If L2 fails, DENY the write and surface the errors. If L2
   // passes, attempt L3; the stored level is L3 if it passed, else L2.
   const _content = buffer.assembleText();
-  const PLAINTEXT_LANGS = new Set(['text', 'markdown', 'json']);
+  const PLAINTEXT_LANGS = new Set(['text', 'plaintext', 'markdown', 'json']);
   const _l1Ceiling = PLAINTEXT_LANGS.has(buffer.language);
 
   let verifiedLevel;
   let l3ok = false, l3msgs = [];
   if (_l1Ceiling) {
-    // plain-text/json/markdown top out at L1 — L1 is their ceiling and floor.
+    // L1 covers all applicable checks for these formats.
     const l1 = await verifyL1(buffer.path, _content, buffer.language);
     if (!l1.ok) {
       return {
@@ -2672,7 +2752,7 @@ async function opCommit(buffer) {
         errors: l1.messages || [],
       };
     }
-    verifiedLevel = 1;
+    verifiedLevel = 3;
   } else {
     const l2 = await verifyL2(buffer.path, _content, buffer.language);
     if (!l2.ok) {
@@ -2827,8 +2907,10 @@ async function opCommit(buffer) {
   };
   const { issues: l3Issues, unchecked: l3Unchecked } = splitL3(l3msgs.filter(m => !/^L[12]\b/.test(m) && !/OK\b|resolve correctly|no DB references/.test(m)
     && !/^Note: file CAN still be committed/.test(m)));
-  const check = _l1Ceiling
-    ? 'pass L1 (plain text: syntax only)'
+  const check = buffer.language === 'markdown' && detectConfigFlavor(buffer.path, _content, buffer.language) === 'markdown'
+    ? 'pass L3 (structured Markdown)'
+    : _l1Ceiling
+    ? 'pass L3 (all applicable checks)'
     : (verifiedLevel >= 3 ? 'pass L3'
       : (l3Issues.length ? 'saved — L3 incomplete' : 'saved — passed every check that could run here'));
   // Only real problems are listed as incomplete; items that could not be

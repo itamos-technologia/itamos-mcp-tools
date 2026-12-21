@@ -1,0 +1,179 @@
+// =============================================================================
+// Macro-aware parsing for the C family (C, C++, CUDA/HIP, Metal, Objective-C)
+// =============================================================================
+// tree-sitter does not run the preprocessor, so real code full of project macros breaks
+// the grammar where a macro stands for something that is not an expression:
+//   TORCH_API bool f(...);            export / attribute macros before a declaration
+//   struct TORCH_API X : Base {       ... or inside a class head
+//   C10_HOST_DEVICE inline T g(T x)   host/device markers
+//   void f() __ubsan_ignore_x__ {     trailing attribute macros
+//   C10_CLANG_DIAGNOSTIC_PUSH()       macro "statements" without a semicolon
+//   DELEGATE_OP(int8_t, cudaSum, +);  macro calls whose arguments are types / operators
+// One error there also derails everything after it. This parses, and only when the tree
+// has errors, blanks such macro uses ON THE ERROR LINES (each character -> a space, line
+// breaks kept, so every offset and line number is unchanged) and parses again, as long as
+// that lowers the number of errors. The tree then describes the original text exactly:
+// segments are cut from the original, only the masked macros are seen as whitespace.
+// Code that parses cleanly is never touched.
+
+const MAX_ROUNDS = 8;
+const MAX_CALL_CHARS = 4000;          // longest macro call (balanced parens) we blank
+
+// ALL_CAPS (3+ chars, at least one letter) or __lowercase_dunder__
+const MACRO_WORD = /^(?=[A-Z0-9_]*[A-Z])[A-Z_][A-Z0-9_]{2,}$|^__[a-z0-9_]+__$/;
+const CLASS_KW = /\b(class|struct|union)\s*$/;
+
+export function countParseErrors(tree) {
+  let n = 0;
+  const walk = (node) => {
+    if (node.type === 'ERROR' || node.isMissing) n++;
+    if (node.hasError) for (const c of node.children) walk(c);
+  };
+  walk(tree.rootNode);
+  return n;
+}
+
+// rows (0-based) worth looking at: the innermost error nodes' lines and the two lines above
+// (a macro line without its semicolon is reported on the line after it)
+function errorRows(tree) {
+  const errs = [];
+  const walk = (node) => {
+    if (node.type === 'ERROR' || node.isMissing) errs.push(node);
+    if (node.hasError) for (const c of node.children) walk(c);
+  };
+  walk(tree.rootNode);
+  const rows = new Set();
+  for (const e of errs) {
+    if (errs.some(o => o !== e && o.startIndex >= e.startIndex && o.endIndex <= e.endIndex)) continue;  // not innermost
+    const r0 = e.startPosition.row;
+    const r1 = Math.min(e.endPosition.row, r0 + 30);
+    for (let r = Math.max(0, r0 - 2); r <= r1; r++) rows.add(r);
+  }
+  return rows;
+}
+
+// index just past the ')' matching the '(' at i, or -1
+function matchParen(text, i) {
+  let depth = 0;
+  const end = Math.min(text.length, i + MAX_CALL_CHARS);
+  for (let k = i; k < end; k++) {
+    const ch = text[k];
+    if (ch === '"' || ch === "'") {                 // skip literals
+      for (k++; k < end && text[k] !== ch; k++) if (text[k] === '\\') k++;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') { depth--; if (depth === 0) return k + 1; }
+  }
+  return -1;
+}
+
+const isIdentStart = (ch) => /[A-Za-z_]/.test(ch || '');
+function skipSpaces(text, i) { while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++; return i; }
+
+// macro uses on one line (text[lineStart, lineEnd)) -> [{ start, end, kind }]
+function candidatesOnLine(text, lineStart, lineEnd) {
+  const out = [];
+  const line = text.slice(lineStart, lineEnd);
+  if (/^\s*#/.test(line)) return out;               // preprocessor lines are the grammar's business
+  const re = /[A-Za-z_][A-Za-z0-9_]*/g;
+  let m;
+  while ((m = re.exec(line))) {
+    const word = m[0];
+    if (!MACRO_WORD.test(word)) continue;
+    const s = lineStart + m.index;
+    const e = s + word.length;
+    let before = s - 1;
+    while (before >= lineStart && (text[before] === ' ' || text[before] === '\t')) before--;
+    const prev = before >= lineStart ? text[before] : '';
+    if (prev === ':' || prev === '.' || prev === '>' || prev === '#') continue;   // X::Y, a.Y, p->Y, ##
+    const n = skipSpaces(text, e);
+    const next = text[n];
+    if (next === '(') {
+      // CAPS(...) — blank the whole call when it stands alone (a "statement" macro, maybe
+      // with ;) or is followed by more of a declaration (an attribute macro with arguments)
+      const close = matchParen(text, n);
+      if (close < 0) continue;
+      let after = skipSpaces(text, close);
+      const atLineStart = line.slice(0, m.index).trim() === '';
+      let end = close;
+      if (text[after] === ';' && atLineStart) { end = after + 1; after = skipSpaces(text, after + 1); }
+      const rest = text[after];
+      const standsAlone = atLineStart && (rest === '\n' || rest === undefined || rest === '\r' ||
+        text.startsWith('//', after) || text.startsWith('/*', after));
+      const attributeLike = isIdentStart(rest) || rest === '{';
+      if (standsAlone || attributeLike) out.push({ start: s, end, kind: 'call' });
+      re.lastIndex = Math.max(re.lastIndex, Math.min(close, lineEnd) - lineStart);
+      continue;
+    }
+    // bare CAPS word: an attribute / export macro when a declaration continues after it
+    if (CLASS_KW.test(text.slice(lineStart, s))) { out.push({ start: s, end: e, kind: 'word' }); continue; }
+    if (!(isIdentStart(next) || next === '{')) continue;            // FOO *p, FOO;, FOO = ...: leave it
+    if (isIdentStart(next)) {
+      // "FOO x;" / "FOO x = 1" / "FOO x, y" / "FOO x[" / "FOO x)": FOO is a type there, leave it
+      const id = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(n, n + 200))[0];
+      const k = skipSpaces(text, n + id.length);
+      if (';=,[)'.includes(text[k] || '\0')) continue;
+    }
+    out.push({ start: s, end: e, kind: 'word' });
+  }
+  return out;
+}
+
+function lineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) if (text[i] === '\n') starts.push(i + 1);
+  return starts;
+}
+
+function blank(text, ranges) {
+  if (!ranges.length) return text;
+  const chars = text.split('');
+  for (const { start, end } of ranges) {
+    for (let i = start; i < end; i++) if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
+  }
+  return chars.join('');
+}
+
+// parser: a tree-sitter Parser with a C-family grammar set. Returns
+// { tree, masked: [{start, end, kind, text}], errorsBefore, errorsAfter }.
+export function parseCFamily(parser, text) {
+  let tree = parser.parse(text);
+  const errorsBefore = countParseErrors(tree);
+  if (!errorsBefore) return { tree, masked: [], errorsBefore, errorsAfter: 0 };
+  const starts = lineStarts(text);
+  let cur = text;
+  let errors = errorsBefore;
+  const masked = [];
+  const done = new Set();
+  for (let round = 0; round < MAX_ROUNDS && errors > 0; round++) {
+    const cands = [];
+    for (const r of [...errorRows(tree)].sort((a, b) => a - b)) {
+      if (r >= starts.length) continue;
+      const ls = starts[r];
+      const le = r + 1 < starts.length ? starts[r + 1] - 1 : text.length;
+      for (const c of candidatesOnLine(cur, ls, le)) {
+        if (done.has(c.start)) continue;
+        done.add(c.start);
+        cands.push(c);
+      }
+    }
+    if (!cands.length) break;
+    // all of them, else only the macro calls, else only the bare words
+    let accepted = null;
+    for (const set of [cands, cands.filter(c => c.kind === 'call'), cands.filter(c => c.kind === 'word')]) {
+      if (!set.length || (accepted && set === cands)) continue;
+      const next = blank(cur, set);
+      const t2 = parser.parse(next);
+      const e2 = countParseErrors(t2);
+      if (e2 < errors) { accepted = { set, next, t2, e2 }; break; }
+    }
+    if (!accepted) break;
+    for (const c of accepted.set) masked.push({ ...c, text: text.slice(c.start, c.end) });
+    cur = accepted.next;
+    tree = accepted.t2;
+    errors = accepted.e2;
+  }
+  masked.sort((a, b) => a.start - b.start);
+  return { tree, masked, errorsBefore, errorsAfter: errors };
+}

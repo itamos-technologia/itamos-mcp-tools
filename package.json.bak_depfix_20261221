@@ -1,0 +1,19 @@
+{
+  "name": "itamos-mcp-sandbox",
+  "version": "1.1.0",
+  "type": "module",
+  "description": "Itamos public MCP sandbox server",
+  "main": "server-sandbox.js",
+  "scripts": {
+    "start": "node server-sandbox.js",
+    "postinstall": "npm --prefix tools/master-architect ci && (npm --prefix grammars ci || (echo \"grammars: a stock grammar could not be compiled here; installing without compiling (the prebuilt parsers in grammars/ still work)\" && npm --prefix grammars ci --ignore-scripts))"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.31.0",
+    "better-sqlite3": "^12.9.0",
+    "express": "^5.2.1",
+    "markdown-it": "15.0.3",
+    "saxes": "6.0.0",
+    "zod": "^4.6.5"
+  }
+}

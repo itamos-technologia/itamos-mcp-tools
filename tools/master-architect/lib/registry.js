@@ -47,6 +47,16 @@ function loadRegistry() {
   return _registry;
 }
 
+// Files known by their name, whatever their extension: build files are code, not text documents, so they are
+// never segmented as prose or sent to the embedder (CMakeLists.txt would otherwise be ".txt" = plain text).
+const BY_NAME = {
+  'cmakelists.txt': { language: 'cmake' },
+};
+export function knownByName(filePath) {
+  const norm = String(filePath).replace(/\\/g, '/');
+  return BY_NAME[norm.slice(norm.lastIndexOf('/') + 1).toLowerCase()] || null;
+}
+
 export function detectLanguage(filePath, content) {
   const reg = loadRegistry();
   // Location-based nginx detection FIRST. nginx vhosts in sites-enabled/
@@ -63,6 +73,8 @@ export function detectLanguage(filePath, content) {
   if (base === 'nginx.conf' || NGINX_DIRS.has(parentName)) {
     return { kind: 'supported', language: 'nginx', parserFile: 'nginx.js' };
   }
+  const named = knownByName(filePath);
+  if (named) return { kind: 'opaque', language: named.language, isBinary: false };
 
   const ext = path.extname(filePath).toLowerCase();
   // .h: C or C++ by content (lib/c_header.js); content optional, read from disk otherwise

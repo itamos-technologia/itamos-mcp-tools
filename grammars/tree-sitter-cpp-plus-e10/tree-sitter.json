@@ -1,0 +1,5 @@
+{
+  "grammars": [{ "name": "cpp_plus_e10", "camelcase": "cpp_plus_e10", "title": "cpp_plus_e10", "scope": "source.cpp_plus_e10",
+                 "path": ".", "file-types": [] }],
+  "metadata": { "version": "0.1.0", "license": "MIT", "description": "cpp_plus_e10 grammar" }
+}

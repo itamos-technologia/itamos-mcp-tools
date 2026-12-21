@@ -1,0 +1,27 @@
+# itamos-git-share.service (22 Nov 2026) — read-only git daemon for the owner's sandbox sessions.
+# Loopback only: the sandbox server runs `git clone` on the host itself (sandbox_tools/git.js), so nothing on the LAN,
+# Tailscale or the internet can reach this port. Access from sandboxes is gated in the MCP layer by
+# private_git_gate.js (allowlisted sandbox keys only; everyone else gets "repository not found").
+# Serves only the bare mirrors under /tank/projects/git-share (refreshed by git_share_sync.sh), never the real repos.
+# upload-pack only (clone/fetch): no push, no archive.
+# Install: sudo cp itamos-git-share.service /etc/systemd/system/ && sudo systemctl daemon-reload \
+#          && sudo systemctl enable --now itamos-git-share
+[Unit]
+Description=Itamos read-only git share for the owner's sandbox (loopback only)
+After=network.target zfs-mount.service
+RequiresMountsFor=/tank/projects
+
+[Service]
+User=bncs
+Group=bncs
+ExecStart=/usr/bin/git daemon --reuseaddr --listen=127.0.0.1 --port=9418 --base-path=/tank/projects/git-share \
+    --disable=receive-pack --disable=upload-archive --informative-errors
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadOnlyPaths=/tank/projects/git-share
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

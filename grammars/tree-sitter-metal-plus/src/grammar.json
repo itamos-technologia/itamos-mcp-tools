@@ -14709,6 +14709,10 @@
                 {
                   "type": "STRING",
                   "value": "enum"
+                },
+                {
+                  "type": "STRING",
+                  "value": "typename"
                 }
               ]
             },

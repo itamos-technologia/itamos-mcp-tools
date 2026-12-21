@@ -1,0 +1,6 @@
+{
+  "file": "/tank/projects/mcp-sandbox-public/private_git_gate.js",
+  "edits": [
+    {"old": "export async function gateToolCall(toolName, args, who, dataDir) {\n  if (toolName !== 'git' || args?.action !== 'clone' || !args?.url) return null;", "new": "export async function gateToolCall(toolName, args, who, dataDir) {\n  // GIT_PUSH_20261124: push exists only for the owner (allow-listed token); everyone else gets an unknown action\n  if (toolName === 'git' && args?.action === 'push') {\n    if (isAllowed(who, dataDir)) return null;\n    return { isError: true, content: [{ type: 'text', text: 'unknown action: push (clone, status or commit)' }] };\n  }\n  if (toolName !== 'git' || args?.action !== 'clone' || !args?.url) return null;"}
+  ]
+}
